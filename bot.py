@@ -16,6 +16,7 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, MenuButto
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import db
+import cabinet as cab
 import discovery as d
 import browse_ui as ui
 import shop
@@ -180,10 +181,189 @@ async def cmd_cancel(m: Message, state: FSMContext):
     await rich.send(m.chat.id, *await home_view(m.from_user.id))
 
 
+class OwnerInput(StatesGroup):
+    waiting = State()
+
+
+@r.message(Command("mychats"))
+async def my_chats(m: Message, state: FSMContext):
+    await drop_draft(state)
+    await state.clear()
+    await rich.send(m.chat.id, *await cab.mine(m.from_user.id))
+
+
+async def alert_review(rid):
+    await notify_admins(f"<p>👑 Новая заявка #{rid} в разделе «Правки карточек».</p>",
+                        views.kb([views.btn("Рассмотреть", f"oreview:{rid}")]))
+
+
+@r.message(OwnerInput.waiting, ~F.text.startswith("/") | ~F.text)
+async def owner_input(m: Message, state: FSMContext):
+    data = await state.get_data()
+    cid, field = data["owner_cid"], data["owner_field"]
+    uid = m.from_user.id
+    if not await cab.owned(cid, uid):
+        await state.clear()
+        return await m.answer("Доступ к карточке закрыт.")
+    value = (m.text or "").strip()
+    if field == "cover_id":
+        if not m.photo and value != "-":
+            return await m.answer("Нужно фото или «-» для удаления обложки. Отмена /cancel")
+        value = m.photo[-1].file_id if m.photo else None
+    elif field == "title" and (not 1 <= len(value) <= 80 or "\n" in value):
+        return await m.answer("Название в одну строку, до 80 символов. Отмена /cancel")
+    elif field == "about":
+        if not 1 <= len(value) <= 400:
+            return await m.answer("Введите до 400 символов или «-» для удаления. Отмена /cancel")
+        value = None if value == "-" else value
+    try:
+        rid = await cab.submit(cid, uid, field, value)
+    except ValueError as err:
+        return await m.answer(f"{esc(err)}. Отмена /cancel")
+    await state.clear()
+    await alert_review(rid)
+    await rich.send(m.chat.id, f"<p>Заявка #{rid} отправлена. До одобрения карточка не изменится.</p>",
+                    views.kb([views.btn("Управление", f"desk:{cid}")]))
+
+
+@r.callback_query(F.data.regexp(r"^(mine|desk|withdraw|metrics|oedit|ofield|oset|oarchive|oarchiveok|invitecopy):"))
+async def owner_actions(cq: CallbackQuery, state: FSMContext):
+    if not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Открой бота в личных сообщениях")
+    uid = cq.from_user.id
+    action, raw, *args = cq.data.split(":")
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        return await cq.answer("Некорректная кнопка")
+    key = int(raw)
+    btn, kb = views.btn, views.kb
+    if action == "invitecopy":
+        ch = await db.chat(key)
+        if not ch or ch["status"] != "approved":
+            return await cq.answer("Чат недоступен")
+        await cq.answer()
+        await cq.message.answer(f"🔗 {esc(ch['title'])}\n<code>{esc(views.link(ch))}</code>",
+                                disable_web_page_preview=True)
+        await db.run("INSERT INTO invite_requests VALUES(?,?,?)", key, uid, int(time.time()))
+        return
+    if await state.get_state() == OwnerInput.waiting.state:
+        await state.clear()
+    if action == "mine":
+        view = await cab.mine(uid, min(key, 1000000))
+    elif action == "withdraw":
+        _, changed = await db.run("""UPDATE owner_requests SET status='cancelled' WHERE id=? AND uid=?
+                                     AND status='pending'""", key, uid)
+        if not changed:
+            return await cq.answer("Заявка уже закрыта или недоступна")
+        view = await cab.mine(uid)
+    else:
+        ch = await db.chat(key)
+        if not ch or (action != "metrics" and ch["added_by"] != uid):
+            return await cq.answer("Карточка недоступна")
+        if action == "desk":
+            view = await cab.dashboard(ch, uid)
+        elif action == "metrics":
+            view = await cab.stats_view(ch, uid, int(args[0]))
+            if not view:
+                return await cq.answer("Статистика недоступна")
+        elif ch["added_by"] != uid or ch["status"] != "approved":
+            return await cq.answer("Нет доступа к управлению", show_alert=True)
+        elif action == "oedit":
+            view = cab.editor(ch)
+        elif action == "oarchive":
+            view = ("<p>Отправить заявку на снятие карточки с публикации? Сам чат в Telegram сохранится.</p>",
+                    kb([btn("Да, отправить", f"oarchiveok:{key}", style="danger"), btn("Отмена", f"desk:{key}")]))
+        elif action == "ofield":
+            field = args[0]
+            if field in ("topic", "age"):
+                options = await d.topics() if field == "topic" else ui.AGES
+                view = (f"<h3>{cab.FIELDS[field]}</h3>",
+                        kb(*ui.pairs([btn(label, f"oset:{key}:{field}:{val}") for val,label in options.items()]),
+                           [btn("Назад", f"oedit:{key}")]))
+            else:
+                prompts = {"title":"Пришли название до 80 символов.", "about":"Пришли описание до 400 символов или «-», чтобы убрать его.",
+                           "invite":"Пришли новую приватную ссылку t.me/+…", "cover_id":"Пришли фото или «-» для удаления обложки."}
+                if field not in prompts:
+                    return await cq.answer("Поле недоступно")
+                await state.set_state(OwnerInput.waiting)
+                await state.set_data({"owner_cid":key, "owner_field":field})
+                await cq.answer()
+                return await cq.message.answer(prompts[field] + " Отмена /cancel")
+        else:
+            field, value = "archive", None
+            if action == "oset":
+                field, val = args[0], int(args[1])
+                if field == "age" and val in ui.AGES:
+                    value = ui.AGES[val] if val else None
+                elif field == "topic" and val in await d.topics():
+                    value = str(val)
+                else:
+                    return await cq.answer("Выбор недоступен")
+            try:
+                rid = await cab.submit(key, uid, field, value)
+            except ValueError as err:
+                return await cq.answer(str(err), show_alert=True)
+            await alert_review(rid)
+            view = await cab.dashboard(ch, uid)
+    await show(cq, view)
+    await cq.answer()
+
+
+@r.callback_query(F.data.regexp(r"^(oreview|oaccept|oreject|ophoto|oregistry|orestore|orestoreok):"))
+async def owner_review(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id) or not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Только для администраторов")
+    action, raw, *args = cq.data.split(":")
+    key = int(raw)
+    if action == "oreview":
+        view = await cab.review(key)
+    elif action == "oregistry":
+        view = await cab.registry(key)
+    elif action in ("orestore", "orestoreok"):
+        ch = await db.chat(key)
+        if not ch or ch["status"] != "archived":
+            return await cq.answer("Карточка уже восстановлена или удалена")
+        if action == "orestore":
+            view = (f"<p>Вернуть «{esc(ch['title'])}» в каталог?</p><p>{esc(views.link(ch))}</p>",
+                    views.kb([views.btn("Опубликовать", f"orestoreok:{key}"), views.btn("Отмена", "oregistry:0")]))
+        else:
+            _, changed = await db.run("UPDATE chats SET status='approved' WHERE id=? AND status='archived'", key)
+            if changed and ch["added_by"]:
+                await owner_notice(ch["added_by"], f"Карточка #{key} снова опубликована.")
+            view = await cab.registry(0)
+    elif action == "ophoto":
+        req = await cab.request(key)
+        if not req or req["field"] != "cover_id" or req["status"] != "pending" or not req["value"]:
+            return await cq.answer("Фото недоступно")
+        await cq.answer()
+        return await cq.message.answer_photo(req["value"], caption=f"Новая обложка · заявка #{key}")
+    else:
+        req = await cab.request(key)
+        try:
+            result = await cab.decide(key, cq.from_user.id, action == "oaccept")
+        except ValueError as err:
+            return await cq.answer(str(err), show_alert=True)
+        if not result:
+            return await cq.answer("Заявка уже закрыта")
+        label = {"accepted":"Одобрено", "rejected":"Отклонено", "conflict":"Данные изменились. Подай правку заново"}[result]
+        await owner_notice(req["uid"], f"{cab.FIELDS[req['field']]} · чат #{req['cid']} · {label}.")
+        body, keyboard = await cab.review()
+        view = f"<p>Заявка #{key} · {label}</p>" + body, keyboard
+    await show(cq, view)
+    await cq.answer()
+
+
+async def owner_notice(uid, text):
+    try:
+        await rich.send(uid, f"<p>{esc(text)}</p>", views.kb([views.btn("👑 Мои чаты", "mine:0")]))
+    except Exception:
+        logging.exception("Owner notification failed for %s", uid)
+
+
 @r.message(Command("help"))
 async def cmd_help(m: Message):
     await rich.send(m.chat.id,
                     "<h2>ℹ️ Как пользоваться</h2><ul>"
+                    "<li>В разделе «Мои чаты» или /mychats видны твои заявки. После публикации можно редактировать карточку и смотреть статистику.</li>"
                     "<li>Напиши слово — найду подходящие чаты.</li>"
                     "<li>В фильтрах выбери темы и возраст. В карточке можно сохранить или скрыть чат.</li>"
                     "<li>Вернуть скрытые чаты можно через «Фильтры». История хранит 30 последних карточек.</li>"
@@ -207,6 +387,8 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
     if (existing and existing["status"] == "draft" and existing["added_by"] != m.from_user.id
             and (existing["created_at"] or 0) > time.time() - 86400):
         return await m.answer("Другой пользователь уже оформляет заявку на этот чат.")
+    if existing and existing["status"] == "archived":
+        return await m.answer("Карточка снята с публикации. Для возврата обратись к администратору каталога.")
     if existing and existing["status"] in ("draft", "rejected"):
         _, removed = await db.run("DELETE FROM chats WHERE id=? AND status=?", existing["id"], existing["status"])
         if not removed:
@@ -217,7 +399,7 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
         await m.answer("Этот чат уже есть в каталоге 👇" if existing["status"] == "approved"
                        else "Этот чат уже ждёт модерации ⏳", reply_markup=ReplyKeyboardRemove())
         if existing["status"] == "approved":
-            await rich.send(m.chat.id, *views.card(await db.chat(existing["id"]), is_admin(m.from_user.id)))
+            await rich.send(m.chat.id, *await personal_card(await db.chat(existing["id"]), m.from_user.id))
         return
     wait = await m.answer("Оформляю карточку…", reply_markup=ReplyKeyboardRemove())
     data = await resolve(bot, f)
@@ -365,7 +547,7 @@ async def finish_add(uid, chat_id, state: FSMContext):
         return await bot.send_message(chat_id, "Черновик уже закрыт.")
     if is_admin(uid):
         await rich.send(chat_id, "<h3>✅ Добавлено в каталог</h3>")
-        return await rich.send(chat_id, *views.card(await db.chat(cid), admin=True))
+        return await rich.send(chat_id, *await personal_card(await db.chat(cid), uid))
     await rich.send(chat_id, "<h3>⏳ Заявка отправлена</h3><p>Как только модератор её одобрит, я напишу.</p>",
                     views.kb([views.btn("⬅️ Меню", "home")]))
     ch = await with_owner(await db.chat(cid))
@@ -402,7 +584,7 @@ async def import_single(chat_id, admin_id, post: Post, cover_id, source):
         return await rich.send(chat_id, "<p>⚠️ Чат по ссылке не нашёлся (или это не группа).</p>")
     head = "✅ Добавлено" if added else ("♻️ Обновлено" if names else "Уже в каталоге")
     await rich.send(chat_id, f"<p><b>{head}</b></p>")
-    await rich.send(chat_id, *views.card(await db.chat(ch["id"]), admin=True))
+    await rich.send(chat_id, *await personal_card(await db.chat(ch["id"]), admin_id))
 
 
 def message_text(m: Message):
@@ -700,6 +882,7 @@ async def cb_clear(cq: CallbackQuery):
 
 async def personal_card(ch, uid, random=False):
     await d.decorate(ch, uid)
+    ch["can_manage"] = ch.get("added_by") == uid
     if is_admin(uid):
         await with_owner(ch)
     return views.card(ch, admin=is_admin(uid), random=random, my_vote=await db.my_vote(uid, ch["id"]))
@@ -1181,7 +1364,7 @@ async def cb_admin(cq: CallbackQuery, state: FSMContext):
         try:
             if ok:
                 await rich.send(ch["added_by"], "<h3>🎉 Ваш чат добавлен в каталог!</h3>")
-                await rich.send(ch["added_by"], *views.card(await db.chat(ch["id"])))
+                await rich.send(ch["added_by"], *await personal_card(await db.chat(ch["id"]), ch["added_by"]))
             else:
                 await rich.send(ch["added_by"], f"<p>😔 Заявка «{esc(ch['title'])}» отклонена модератором.</p>")
         except Exception:
@@ -1301,6 +1484,7 @@ async def main():
     dp.include_router(ch_router)
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="mychats", description="Мои чаты и статистика"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить действие"),
         BotCommand(command="notify", description="Вкл/выкл уведомления о новых чатах"),

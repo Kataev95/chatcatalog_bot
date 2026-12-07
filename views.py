@@ -71,7 +71,7 @@ def home(st, admin=False):
          btn("🎲 Рандом", "rnd")],
         [btn("🎯 Для меня", "rec:0"), btn("🎛 Фильтры", "filters")],
         [btn("❤️ Избранное", "fav:0"), btn("🕓 История", "hist:0")],
-        [btn("➕ Добавить свой чат", "add", style="success")],
+        [btn("👑 Мои чаты", "mine:0"), btn("➕ Добавить чат", "add", style="success")],
         [btn("🛍 Магазин услуг · Улучшения чата", "shop", style="primary")],
         [btn("🔍 Поиск", "search")],
     ]
@@ -164,7 +164,9 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
         marks = ch.get("marks", set())
         rows.append([btn("💔 Убрать из избранного" if "fav" in marks else "❤️ В избранное", f"mark:fav:{ch['id']}"),
                      btn("👁 Вернуть" if "hide" in marks else "🙈 Больше не показывать", f"mark:hide:{ch['id']}")])
-        rows.append([btn("⚠️ Ссылка не работает", f"broken:{ch['id']}")])
+        rows.append([btn("📩 Получить ссылку", f"invitecopy:{ch['id']}"), btn("⚠️ Ссылка не работает", f"broken:{ch['id']}")])
+        if ch.get("can_manage"):
+            rows.append([btn("👑 Управление", f"desk:{ch['id']}")])
     if random:
         rows.append([btn("🎲 Ещё случайный", "rnd", style="primary")])
     if admin:
@@ -172,6 +174,7 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
         rows.append([btn("✏️ Название", f"ren:{ch['id']}"), btn("🖼 Обложка", f"pic:{ch['id']}"),
                      btn("🗑 Удалить", f"del:{ch['id']}", style="danger")])
         if ch.get("status") == "approved":
+            rows.append([btn("📊 Статистика чата", f"metrics:{ch['id']}:7")])
             rows.append([btn("📣 Разослать всем" + (" (уже было)" if ch.get("broadcast_at") else ""),
                              f"bc:{ch['id']}")])
     rows.append([btn("⬅️ Ко всем чатам", "all:0"), btn("Меню", "home")])
@@ -196,7 +199,8 @@ def admin_panel(st):
     )
     return body, kb([btn(f"📝 Модерация ({st['pending']})", "pend", style="primary")],
                     [btn("📊 Статистика", "stats"), btn("🛍 Заказы", "orders")],
-                    [btn("👤 Владельцы чатов", "own:0"), btn("🔗 Ссылки", "links:0")],
+                    [btn("👤 Авторы заявок", "own:0"), btn("🔗 Ссылки", "links:0")],
+                    [btn("✏️ Правки карточек", "oreview:0"), btn("👑 Владельцы и архив", "oregistry:0")],
                     [btn("📂 Категории", "categories")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
@@ -335,7 +339,7 @@ def owners_view(rows, total, people, page, page_size):
             f"👤 {profile({'id': r['added_by'], 'name': r['name'], 'username': r['username']})}"
             f"{'<br/>📅 ' + time.strftime('%d.%m.%Y', time.localtime(r['created_at'])) if r.get('created_at') else ''}</li>"
             for r in rows) + "</ol>"
-    body = (f"<h2>👤 Владельцы чатов</h2><p>Чатов от пользователей: <b>{total}</b> · людей: <b>{people}</b></p>"
+    body = (f"<h2>👤 Авторы заявок</h2><p>Чатов от пользователей: <b>{total}</b> · людей: <b>{people}</b></p>"
             + items +
             "<footer>Нажми имя, чтобы открыть профиль. ⏳ — ещё на модерации. "
             "Если @username нет, пользователь его не завёл или давно не заходил в бота.</footer>")
