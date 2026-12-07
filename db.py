@@ -1,4 +1,6 @@
+import asyncio
 import time
+from contextlib import asynccontextmanager
 import aiosqlite
 from config import DB_PATH
 
@@ -51,12 +53,36 @@ async def init():
             await _db.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     if "broadcast_at" not in cols:
         await _db.execute("ALTER TABLE chats ADD COLUMN broadcast_at INTEGER")
+    if "pin_end" not in pcols:
+        await _db.execute("ALTER TABLE payments ADD COLUMN pin_end INTEGER")
+    # Keep existing receipts, even if older versions recorded duplicates.
+    await _db.executescript("""
+        CREATE TABLE IF NOT EXISTS receipts(charge_id TEXT PRIMARY KEY);
+        INSERT OR IGNORE INTO receipts SELECT charge_id FROM payments WHERE charge_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS ix_tgid ON chats(tg_id);
+        CREATE TABLE IF NOT EXISTS reports(chat_id INTEGER,user_id INTEGER,PRIMARY KEY(chat_id,user_id));
+    """)
     await _db.commit()
 
 
+_lock = asyncio.Lock()
+
+
+@asynccontextmanager
+async def transaction():
+    async with _lock:
+        try:
+            await _db.execute("BEGIN IMMEDIATE")
+            yield _db
+            await _db.commit()
+        except BaseException:
+            await _db.rollback()
+            raise
+
+
 async def q(sql, *a):
-    cur = await _db.execute(sql, a)
-    return [dict(r) for r in await cur.fetchall()]
+    async with _lock:
+        return [dict(r) for r in await _db.execute_fetchall(sql, a)]
 
 
 async def one(sql, *a):
@@ -65,8 +91,8 @@ async def one(sql, *a):
 
 
 async def run(sql, *a):
-    cur = await _db.execute(sql, a)
-    await _db.commit()
+    async with transaction() as conn:
+        cur = await conn.execute(sql, a)
     return cur.lastrowid, cur.rowcount
 
 
@@ -135,6 +161,7 @@ async def random_chat():
 async def delete_chat(cid):
     await run("DELETE FROM chats WHERE id=?", cid)
     await run("DELETE FROM votes WHERE chat_id=?", cid)
+    await run("DELETE FROM reports WHERE chat_id=?", cid)
 
 
 # ---------- лайки ----------
@@ -162,14 +189,29 @@ async def log_view(cid, uid):
 
 
 # ---------- закрепление ----------
+async def claim(conn, charge_id):
+    if not charge_id:
+        raise ValueError("Missing charge ID")
+    cur = await conn.execute("INSERT OR IGNORE INTO receipts VALUES(?)", (charge_id,))
+    return cur.rowcount == 1
+
+
 async def pin(cid, uid, days, stars, charge_id):
-    ch = await chat(cid)
-    now = int(time.time())
-    until = max(now, int((ch or {}).get("pinned_until") or 0)) + days * 86400
-    await update_chat(cid, pinned_until=until)
-    await run("INSERT INTO payments(user_id,chat_id,days,stars,charge_id,ts) VALUES(?,?,?,?,?,?)",
-              uid, cid, days, stars, charge_id, now)
-    return until
+    """None = replay, 0 = paid but needs manual review."""
+    async with transaction() as conn:
+        if not await claim(conn, charge_id):
+            return None
+        now = int(time.time())
+        rows = await conn.execute_fetchall(
+            "SELECT pinned_until FROM chats WHERE id=? AND status='approved'", (cid,))
+        until = 0
+        if rows:
+            until = max(now, rows[0][0] or 0) + days * 86400
+            await conn.execute("UPDATE chats SET pinned_until=? WHERE id=?", (until, cid))
+        await conn.execute("""INSERT INTO payments(user_id,chat_id,days,stars,charge_id,ts,status,pin_end)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                           (uid, cid, days, stars, charge_id, now, "paid" if until else "review", until))
+        return until
 
 
 async def payment(pid):
@@ -177,18 +219,33 @@ async def payment(pid):
 
 
 async def mark_refunded(pid):
-    p = await payment(pid)
-    await run("UPDATE payments SET refunded=1 WHERE id=?", pid)
-    if p and not p.get("service"):
-        await run("UPDATE chats SET pinned_until=MAX(0, COALESCE(pinned_until,0) - ?) WHERE id=?",
-                  p["days"] * 86400, p["chat_id"])
+    async with transaction() as conn:
+        rows = await conn.execute_fetchall("SELECT * FROM payments WHERE id=? AND refunded=0", (pid,))
+        if not rows:
+            return
+        p = rows[0]
+        await conn.execute("UPDATE payments SET refunded=1 WHERE id=? OR charge_id=?", (pid, p["charge_id"]))
+        if not p["service"] and p["status"] != "review":
+            now = int(time.time())
+            duration = p["days"] * 86400
+            end = p["pin_end"] if p["pin_end"] is not None else p["ts"] + duration
+            unused = min(duration, max(0, end - now))
+            if unused:
+                await conn.execute("UPDATE chats SET pinned_until=MAX(?,pinned_until-?) WHERE id=? AND pinned_until>?",
+                                   (now, unused, p["chat_id"], now))
+                await conn.execute("""UPDATE payments SET pin_end=pin_end-?
+                                    WHERE chat_id=? AND id>? AND refunded=0 AND pin_end>0""",
+                                   (unused, p["chat_id"], pid))
 
 
-# ---------- магазин услуг ----------
 async def add_order(uid, service, qty, stars, charge_id):
-    pid, _ = await run("""INSERT INTO payments(user_id,chat_id,days,stars,charge_id,ts,service,qty,status)
-                          VALUES(?,NULL,0,?,?,?,?,?,'new')""", uid, stars, charge_id, int(time.time()), service, qty)
-    return pid
+    async with transaction() as conn:
+        if not await claim(conn, charge_id):
+            return None
+        cur = await conn.execute("""INSERT INTO payments(user_id,chat_id,days,stars,charge_id,ts,service,qty,status)
+                          VALUES(?,NULL,0,?,?,?,?,?,'new')""",
+                                 (uid, stars, charge_id, int(time.time()), service, qty))
+        return cur.lastrowid
 
 
 async def set_order(pid, **f):

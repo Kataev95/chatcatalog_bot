@@ -134,9 +134,8 @@ async def with_owner(ch):
 async def drop_draft(state: FSMContext):
     data = await state.get_data()
     if data.get("chat_id"):
-        ch = await db.chat(data["chat_id"])
-        if ch and ch["status"] == "draft":
-            await db.delete_chat(ch["id"])
+        await db.run("DELETE FROM chats WHERE id=? AND status='draft' AND added_by=?",
+                     data["chat_id"], state.key.user_id)
 
 
 def add_keyboard():
@@ -201,8 +200,13 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
                       cover_id: str | None = None):
     existing = await db.find_existing(username=f.key if f.kind == "public" else None,
                                       invite=f.key if f.kind == "invite" else None, tg_id=tg_id)
+    if (existing and existing["status"] == "draft" and existing["added_by"] != m.from_user.id
+            and (existing["created_at"] or 0) > time.time() - 86400):
+        return await m.answer("Другой пользователь уже оформляет заявку на этот чат.")
     if existing and existing["status"] in ("draft", "rejected"):
-        await db.delete_chat(existing["id"])
+        _, removed = await db.run("DELETE FROM chats WHERE id=? AND status=?", existing["id"], existing["status"])
+        if not removed:
+            return await m.answer("Статус заявки изменился. Попробуй ещё раз.")
         existing = None
     if existing:
         await state.clear()
@@ -211,7 +215,7 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
         if existing["status"] == "approved":
             await rich.send(m.chat.id, *views.card(await db.chat(existing["id"]), is_admin(m.from_user.id)))
         return
-    wait = await m.answer("🔎 Проверяю…", reply_markup=ReplyKeyboardRemove())
+    wait = await m.answer("Оформляю карточку…", reply_markup=ReplyKeyboardRemove())
     data = await resolve(bot, f)
     await wait.delete()
     if not data:
@@ -226,6 +230,8 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
             if k in ("cover_id", "age", "tags") or not data.get(k):
                 data[k] = v
     cid = await db.add_chat(**data, status="draft", added_by=m.from_user.id, source="user")
+    if not cid:
+        return await m.answer("Заявка уже создана. Вернись в меню через /start.")
     await state.update_data(chat_id=cid)
     if post and post.title and (post.about or data.get("about")):
         # прислали готовый пост-карточку — описание уже есть
@@ -262,6 +268,9 @@ async def add_link(m: Message, state: FSMContext):
 async def add_about(m: Message, state: FSMContext):
     cid = (await state.get_data())["chat_id"]
     ch = await db.chat(cid)
+    if not ch or ch["status"] != "draft" or ch["added_by"] != m.from_user.id:
+        await state.clear()
+        return await m.answer("Черновик закрыт. Начни заново через /start.")
     text = m.text.strip()
     if ch["kind"] == "private_link" and ch["title"] in ("Чат", "Приватный чат", None, ""):
         title, _, rest = text.partition("\n")
@@ -283,6 +292,9 @@ async def add_skip(cq: CallbackQuery, state: FSMContext):
 async def ask_photo(chat_id, state: FSMContext):
     await state.set_state(Add.photo)
     ch = await db.chat((await state.get_data())["chat_id"])
+    if not ch or ch["status"] != "draft" or ch["added_by"] != chat_id:
+        await state.clear()
+        return await bot.send_message(chat_id, "Черновик закрыт. Начни заново через /start.")
     if ch.get("cover_id"):
         return await finish_add(ch["added_by"], chat_id, state)
     if ch.get("avatar_id"):
@@ -342,11 +354,13 @@ async def ren_set(m: Message, state: FSMContext):
 async def finish_add(uid, chat_id, state: FSMContext):
     cid = (await state.get_data())["chat_id"]
     await state.clear()
+    _, changed = await db.run("UPDATE chats SET status=? WHERE id=? AND added_by=? AND status='draft'",
+                              "approved" if is_admin(uid) else "pending", cid, uid)
+    if not changed:
+        return await bot.send_message(chat_id, "Черновик уже закрыт.")
     if is_admin(uid):
-        await db.update_chat(cid, status="approved")
         await rich.send(chat_id, "<h3>✅ Добавлено в каталог</h3>")
         return await rich.send(chat_id, *views.card(await db.chat(cid), admin=True))
-    await db.update_chat(cid, status="pending")
     await rich.send(chat_id, "<h3>⏳ Заявка отправлена</h3><p>Как только модератор её одобрит, я напишу.</p>",
                     views.kb([views.btn("⬅️ Меню", "home")]))
     ch = await with_owner(await db.chat(cid))
@@ -360,7 +374,7 @@ async def finish_add(uid, chat_id, state: FSMContext):
 
 # ============================ импорт (админ) ============================
 async def start_import(chat_id, admin_id, found, source="import", extra=None):
-    msg = await rich.send(chat_id, f"<p>⏳ Нашёл ссылок: <b>{len(found)}</b>. Проверяю…</p>")
+    msg = await rich.send(chat_id, f"<p>⏳ Нашёл ссылок: <b>{len(found)}</b>. Добавляю…</p>")
     mid = msg["message_id"]
 
     async def progress(i, n):
@@ -580,14 +594,75 @@ async def cb_search_page(cq: CallbackQuery, state: FSMContext):
 @r.callback_query(F.data.startswith("card:"))
 async def cb_card(cq: CallbackQuery):
     ch = await db.chat(int(cq.data.split(":")[1]))
-    if not ch:
-        return await cq.answer("Чат удалён", show_alert=True)
+    if not ch or ch["status"] != "approved":
+        return await cq.answer("Карточка недоступна", show_alert=True)
     await db.log_view(ch["id"], cq.from_user.id)
     if is_admin(cq.from_user.id):
         await with_owner(ch)
     await rich.send(cq.message.chat.id, *views.card(ch, admin=is_admin(cq.from_user.id),
                                                     my_vote=await db.my_vote(cq.from_user.id, ch["id"])))
     await cq.answer()
+
+
+@r.callback_query(F.data.startswith("broken:"))
+async def report_link(cq: CallbackQuery):
+    cid = int(cq.data.split(":")[1])
+    _, added = await db.run("""INSERT OR IGNORE INTO reports SELECT id,? FROM chats
+                            WHERE id=? AND status='approved'""", cq.from_user.id, cid)
+    await cq.answer("Жалоба передана администратору" if added else "Уже отправлено или чат недоступен")
+
+
+@r.callback_query(F.data.startswith("links:"))
+async def links_panel(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        return await cq.answer("Только для админов")
+    page = int(cq.data.split(":")[1])
+    rows = await db.q("""SELECT c.*, COUNT(r.user_id) n FROM chats c JOIN reports r ON r.chat_id=c.id
+                       WHERE c.status='approved' GROUP BY c.id ORDER BY c.id LIMIT 9 OFFSET ?""", page * 8)
+    body = "<h3>🔗 Жалобы на ссылки</h3><p>/fixlink 15 новая_ссылка · /clearreports 15 · /del 15</p>"
+    if not rows:
+        body += "<p>На этой странице жалоб нет.</p>"
+    for ch in rows[:8]:
+        body += (f"<p>#{ch['id']} · {esc((ch['title'] or '')[:50])} · жалоб {ch['n']}"
+                 f"<br>{esc(views.link(ch))}</p>")
+    nav = []
+    if page:
+        nav.append(views.btn("←", f"links:{page-1}"))
+    if len(rows) > 8:
+        nav.append(views.btn("→", f"links:{page+1}"))
+    nav.append(views.btn("Админка", "adm"))
+    await show(cq, (body, views.kb(nav)))
+    await cq.answer()
+
+
+@pay.message(Command("clearreports", "fixlink"), F.chat.type == "private")
+async def fix_link(m: Message, command: CommandObject):
+    if not is_admin(m.from_user.id):
+        return
+    args = (command.args or "").split()
+    if not args or not args[0].isascii() or not args[0].isdigit() or len(args[0]) > 18:
+        return await m.answer("/fixlink 15 новая_ссылка или /clearreports 15")
+    cid = int(args[0])
+    ch = await db.chat(cid)
+    if not ch or ch["status"] != "approved":
+        return await m.answer("Чат недоступен.")
+    if command.command == "fixlink":
+        found = extract(args[1]) if len(args) == 2 else []
+        if len(found) != 1 or bool(ch["username"]) != (found[0].kind == "public"):
+            return await m.answer("Нужна одна ссылка прежнего типа.")
+        if found[0].kind == "invite":
+            data = {"invite": found[0].key, "tg_id": ch["tg_id"]}
+        else:
+            data = await resolve(bot, found[0])
+            if not data or (ch["tg_id"] and data.get("tg_id") != ch["tg_id"]):
+                return await m.answer("Невозможно подтвердить тот же Telegram ID.")
+        other = await db.find_existing(username=data.get("username"), invite=data.get("invite"))
+        if other and other["id"] != cid:
+            return await m.answer("Ссылка уже занята.")
+        await db.update_chat(cid, username=data.get("username"), invite=data.get("invite"),
+                             tg_id=data.get("tg_id"))
+    await db.run("DELETE FROM reports WHERE chat_id=?", cid)
+    await m.answer("Ссылка обновлена, жалобы закрыты." if command.command == "fixlink" else "Жалобы закрыты.")
 
 
 # ---------- лайки ----------
@@ -628,13 +703,13 @@ async def cb_pin_buy(cq: CallbackQuery):
     _, cid, days = cq.data.split(":")
     plan = dict(PIN_PLANS).get(int(days))
     ch = await db.chat(int(cid))
-    if not ch or plan is None:
+    if not ch or ch["status"] != "approved" or not plan or int(days) <= 0:
         return await cq.answer("Тариф недоступен", show_alert=True)
     title = (ch["title"] or "чат")[:20]
     await bot.send_invoice(
         cq.message.chat.id,
         title=f"Закрепление в топе: {views.days_word(days)}",
-        description=f"«{title}» будет первым в каталоге с отметкой 📌 на {views.days_word(days)}.",
+        description=f"«{title}» будет в блоке закреплённых с отметкой 📌 на {views.days_word(days)}.",
         payload=f"pin:{ch['id']}:{days}",
         currency="XTR",
         prices=[LabeledPrice(label=f"📌 {views.days_word(days)}", amount=plan)],
@@ -646,15 +721,27 @@ async def cb_pin_buy(cq: CallbackQuery):
 async def pre_checkout(pq: PreCheckoutQuery):
     ok = False
     try:
+        if pq.currency != "XTR" or pq.total_amount <= 0:
+            raise ValueError("Invalid payment")
         kind, a, b = pq.invoice_payload.split(":")
         if kind == "pin":
             ch = await db.chat(int(a))
-            ok = ch and ch["status"] == "approved" and dict(PIN_PLANS).get(int(b)) == pq.total_amount
+            ok = int(b) > 0 and ch and ch["status"] == "approved" and dict(PIN_PLANS).get(int(b)) == pq.total_amount
         elif kind == "svc":
-            ok = shop.get(a) is not None and shop.total(a, int(b)) == pq.total_amount
+            ok = shop.get(a) and int(b) in shop.get(a).get("qty", [1]) and shop.total(a, int(b)) == pq.total_amount
     except Exception:
         pass
     await pq.answer(ok=bool(ok), error_message=None if ok else "Услуга или тариф изменились. Звёзды не списаны.")
+
+
+@pay.message(F.refunded_payment)
+async def refund_event(m: Message):
+    charge = m.refunded_payment.telegram_payment_charge_id
+    row = await db.one("SELECT id FROM payments WHERE charge_id=? ORDER BY id LIMIT 1", charge)
+    if row:
+        await db.mark_refunded(row["id"])
+    else:
+        logging.warning("Refund without a local receipt, message %s", m.message_id)
 
 
 @pay.message(F.successful_payment)
@@ -664,7 +751,14 @@ async def paid(m: Message, state: FSMContext):
         return await paid_service(m, state)
     _, cid, days = sp.invoice_payload.split(":")
     until = await db.pin(int(cid), m.from_user.id, int(days), sp.total_amount, sp.telegram_payment_charge_id)
+    if until is None:
+        return
     ch = await db.chat(int(cid))
+    if not until or not ch:
+        receipt = await db.one("SELECT id FROM payments WHERE charge_id=?", sp.telegram_payment_charge_id)
+        pid = receipt["id"]
+        await notify_admins(f"<p>⚠️ Платёж #{pid}, чат #{int(cid)} недоступен. Проверьте /refund {pid}</p>")
+        return await m.answer(f"Платёж #{pid} получен, чат недоступен. Обратитесь в /paysupport.")
     date = time.strftime("%d.%m.%Y %H:%M", time.localtime(until))
     await rich.send(m.chat.id, f"<h3>📌 Готово! «{esc(ch['title'])}» в топе до {date}</h3>"
                                "<p>Спасибо за поддержку каталога ⭐</p>",
@@ -694,6 +788,8 @@ async def paid_service(m: Message, state: FSMContext):
     qty = int(qty)
     s = shop.get(key) or {}
     oid = await db.add_order(m.from_user.id, key, qty, sp.total_amount, sp.telegram_payment_charge_id)
+    if oid is None:
+        return
     name = esc(shop.title(key, qty))
     if s.get("brief"):
         await state.set_state(Order.brief)
@@ -713,10 +809,44 @@ async def paid_service(m: Message, state: FSMContext):
                         views.kb([views.btn("✅ Выполнено", f"ordok:{oid}", style="success")]))
 
 
-@r.message(Command("paysupport"))
-async def cmd_paysupport(m: Message):
-    await m.answer("💬 Вопросы по оплате закрепления или услуг: напишите сюда, что случилось, и укажите номер заказа "
-                   "или название чата — администратор ответит и при необходимости вернёт звёзды.")
+@pay.message(Command("orders"), F.chat.type == "private")
+async def my_orders(m: Message, state: FSMContext, command: CommandObject):
+    arg = (command.args or "").strip()
+    if not arg:
+        rows = await db.q("""SELECT * FROM payments WHERE user_id=? AND refunded=0
+                          AND status IN ('new','brief','review') ORDER BY id DESC LIMIT 20""", m.from_user.id)
+        lines = []
+        for p in rows:
+            name = esc(shop.title(p["service"], p["qty"])) if p["service"] else "Закрепление"
+            label = "на проверке" if p["status"] == "review" else "в работе"
+            if p["status"] == "new" and (shop.get(p["service"]) or {}).get("brief"):
+                label = f"заполнить анкету → /orders {p['id']}"
+            lines.append(f"#{p['id']} · {name} · {label}")
+        return await m.answer("\n".join(lines) or "Открытых заказов нет.")
+    p = await db.payment(int(arg)) if arg.isascii() and arg.isdigit() and len(arg) < 19 else None
+    if not p or p["user_id"] != m.from_user.id or p["refunded"] or p["status"] != "new":
+        return await m.answer("Анкета недоступна.")
+    brief = (shop.get(p["service"]) or {}).get("brief")
+    if not brief:
+        return await m.answer("Анкета не требуется.")
+    await state.set_state(Order.brief)
+    await state.update_data(order_id=p["id"])
+    await m.answer(f"Заказ #{p['id']}. {esc(brief)} Ответьте одним сообщением.")
+
+
+@pay.message(Command("paysupport"), F.chat.type == "private")
+async def cmd_paysupport(m: Message, command: CommandObject):
+    if not command.args:
+        return await m.answer("Отправьте одним сообщением /paysupport номер заказа и описание проблемы. "
+                              "Вернуться к анкете можно через /orders.")
+    delivered = False
+    for admin in ADMINS:
+        try:
+            await bot.send_message(admin, f"⭐ Поддержка · ID {m.from_user.id}\n{esc(command.args[:3500])}")
+            delivered = True
+        except Exception:
+            logging.exception("Support delivery failed")
+    await m.answer("Обращение передано администратору." if delivered else "Не удалось передать обращение. Повторите позже.")
 
 
 @r.message(Command("refund"))
@@ -736,7 +866,7 @@ async def cmd_refund(m: Message, command: CommandObject):
     if p.get("service"):
         await m.answer(f"↩️ Возвращено {p['stars']} ⭐ за заказ #{p['id']} ({shop.title(p['service'], p.get('qty') or 1)}).")
     else:
-        await m.answer(f"↩️ Возвращено {p['stars']} ⭐, закрепление снято на {views.days_word(p['days'])}.")
+        await m.answer(f"↩️ Возвращено {p['stars']} ⭐, остаток закрепления пересчитан.")
 
 
 @r.message(Command("done"))
@@ -757,7 +887,9 @@ async def finish_order(oid: int) -> str:
         return f"Заказ #{oid} уже возвращён."
     if p.get("status") == "done":
         return f"Заказ #{oid} уже отмечен выполненным."
-    await db.set_order(oid, status="done")
+    _, changed = await db.run("UPDATE payments SET status='done' WHERE id=? AND refunded=0 AND status!='done'", oid)
+    if not changed:
+        return "Заказ уже обработан."
     msg = "🍬 Ириски отправлены!" if p["service"] == "iriski" else "Ваш заказ готов!"
     try:
         await rich.send(p["user_id"], f"<h3>🎉 Заказ #{oid} выполнен</h3><p>{esc(shop.title(p['service'], p['qty'] or 1))}. "
@@ -793,7 +925,7 @@ async def cb_service(cq: CallbackQuery):
 async def cb_service_buy(cq: CallbackQuery):
     _, key, qty = cq.data.split(":")
     s, qty = shop.get(key), int(qty)
-    if not s:
+    if not s or qty not in s.get("qty", [1]):
         return await cq.answer("Услуга недоступна", show_alert=True)
     await bot.send_invoice(
         cq.message.chat.id,
@@ -818,8 +950,11 @@ async def order_brief(m: Message, state: FSMContext):
     oid = (await state.get_data()).get("order_id")
     await state.clear()
     text = m.text or m.caption or "(вложение)"
-    if oid:
-        await db.set_order(oid, brief=text[:1000], status="brief")
+    _, changed = await db.run("""UPDATE payments SET brief=?,status='brief'
+                              WHERE id=? AND user_id=? AND refunded=0 AND status='new'""",
+                              text[:1000], oid, m.from_user.id)
+    if not changed:
+        return await m.answer("Анкета закрыта. Проверьте /orders.")
     await m.answer("🙏 Спасибо! Передал администратору, он свяжется с вами в ближайшее время. "
                    "Дополнения можно присылать через /paysupport.")
     await notify_admins(f"<p>📝 <b>Анкета к заказу #{oid}</b> от "
@@ -891,7 +1026,10 @@ async def cb_admin(cq: CallbackQuery, state: FSMContext):
             await cq.answer("Уже обработано")
             return await next_pending(cq)
         ok = action in ("ok", "okb")
-        await db.update_chat(ch["id"], status="approved" if ok else "rejected")
+        _, changed = await db.run("UPDATE chats SET status=? WHERE id=? AND status='pending'",
+                                  "approved" if ok else "rejected", ch["id"])
+        if not changed:
+            return await cq.answer("Уже обработано")
         try:
             if ok:
                 await rich.send(ch["added_by"], "<h3>🎉 Ваш чат добавлен в каталог!</h3>")
@@ -1017,11 +1155,12 @@ async def main():
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить действие"),
         BotCommand(command="notify", description="Вкл/выкл уведомления о новых чатах"),
+        BotCommand(command="orders", description="Мои заказы и анкеты"),
         BotCommand(command="paysupport", description="Помощь с оплатой"),
     ])
-    # сброс того, что осталось от прежнего бота: кнопка меню Mini App, старые апдейты/вебхук
+    # Сохраняем накопленные уведомления об оплате.
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     logging.info("Bot started. Admins: %s", ADMINS)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
