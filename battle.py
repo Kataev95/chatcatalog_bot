@@ -183,7 +183,17 @@ async def render(row, uid=None, username=None, notice=False, now=None):
             f"🔴 <b>{esc(row['title_a'])}</b>\n{bar(pa)} {pa}% — {a}\n\n"
             f"🔵 <b>{esc(row['title_b'])}</b>\n{bar(pb)} {pb}% — {b}\n\n"
             f"👥 Всего голосов: {total}")
+    # Ссылки берём из текущих карточек, в том числе приватные инвайты.
+    # Кнопки остаются доступны после голосования и в итогах битвы.
     rows = []
+    links = []
+    for side, label in (("a", "🔴 Открыть чат 1"), ("b", "🔵 Открыть чат 2")):
+        ch = await db.chat(row[side])
+        url = views.link(ch) if ch and ch["status"] == "approved" else ""
+        if url:
+            links.append(views.btn(label, url=url))
+    if links:
+        rows.append(links)
     if active:
         body += f"\n⏳ Осталось: {duration(row['ends']-now)}\n🎁 Награда: закрепление на 24 часа."
         mine = await db.one("SELECT side FROM battle_votes WHERE battle_id=? AND uid=?", bid, uid) if uid else None
