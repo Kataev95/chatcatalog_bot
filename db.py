@@ -64,6 +64,8 @@ async def init():
     """)
     from discovery import install
     await install(_db, cols)
+    import cabinet
+    await cabinet.install(_db, cols)
     await _db.commit()
 
 
