@@ -27,57 +27,52 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         await db.init()
         self.addAsyncCleanup(db._db.close)
         self.cid = await db.add_chat(title="Группа <Моя>", invite="https://t.me/+Old12345678",
-                                     status="approved", kind="private_link", added_by=7, source="user")
+                                     status="approved", kind="private_link", added_by=42, source="user")
         self.admin, self.uid = 123, 42
 
-    async def claim(self, uid=42):
-        rid = await cab.submit(self.cid, uid, "claim")
-        self.assertTrue(await cab.ready(rid, uid))
-        return rid
+    async def test_first_author_owns_card(self):
+        self.assertTrue(await cab.owned(self.cid, self.uid))
+        self.assertIn("Управление", str(await cab.mine(self.uid)))
+        self.assertIsNotNone(await cab.metrics(self.cid, self.uid, 7))
+        self.assertFalse(await db.q("SELECT * FROM owner_requests"))
+        for uid in (7, 0):
+            self.assertIsNone(await cab.owned(self.cid, uid))
+            self.assertIsNone(await cab.metrics(self.cid, uid, 7))
+            with self.assertRaises(ValueError):
+                await cab.submit(self.cid, uid, "title", "Mine")
+        ch = await db.chat(self.cid)
+        self.assertIn("desk:", str(await bot.personal_card(ch, self.uid)))
+        stranger = str(await bot.personal_card(ch, 7))
+        self.assertNotIn("desk:", stranger)
+        self.assertNotIn("claim:", stranger)
 
-    async def grant(self):
-        rid = await self.claim()
-        self.assertEqual(await cab.decide(rid, self.admin, True), "accepted")
+    async def test_import_does_not_transfer_ownership(self):
+        api = AsyncMock()
+        item = bot.Found("invite","https://t.me/+Old12345678","чат")
+        await importer.run_import(api, [item], 77, extra={"about":"Обновление"})
+        self.assertTrue(await cab.owned(self.cid, 42))
+        self.assertIsNone(await cab.owned(self.cid, 77))
+        item = bot.Found("invite","https://t.me/+New12345678","Импорт")
+        await importer.run_import(api, [item], 77)
+        self.assertIn("Импорт", str(await cab.mine(77)))
+        item = bot.Found("invite","https://t.me/+Auto12345678","Автоматический")
+        await importer.run_import(api, [item], 0, source="@source")
+        self.assertNotIn("Автоматический", str(await cab.mine(77)))
+        self.assertNotIn("Автоматический", str(await cab.mine(0)))
+        api.get_chat.assert_not_called()
 
-    async def test_no_auto_access(self):
-        self.assertIsNone(await cab.owned(self.cid, 7))
-        self.assertIsNone(await cab.metrics(self.cid, 7, 7))
-        with self.assertRaises(ValueError):
-            await cab.submit(self.cid, 7, "title", "Mine")
-        self.assertIn("Подтвердить права", str(await cab.mine(7)))
-        self.assertNotIn("Группа", str(await cab.mine(88)))
-        rid = await cab.submit(self.cid, self.uid, "claim")
-        self.assertEqual(await cab.submit(self.cid, self.uid, "claim"), rid)
-        self.assertFalse(await cab.ready(rid, 7))
-        self.assertIsNone(await cab.decide(rid, self.admin, True))
-        self.assertTrue(await cab.ready(rid, self.uid))
-        with self.assertRaises(ValueError):
-            await cab.decide(rid, self.uid, True)
-        self.assertEqual(await cab.decide(rid, self.admin, False), "rejected")
+    async def test_pending_publication(self):
+        await db.update_chat(self.cid, status="pending")
+        self.assertIn("На модерации", str(await cab.mine(self.uid)))
         self.assertIsNone(await cab.owned(self.cid, self.uid))
-
-    async def test_racing_claims_and_revocation(self):
-        a, b = await self.claim(), await self.claim(8)
-        results = await asyncio.gather(cab.decide(a, 1, True), cab.decide(b, 2, True))
-        self.assertEqual(results.count("accepted"), 1)
-        uid = (await db.chat(self.cid))["manager_id"]
-        rid = await cab.submit(self.cid, uid, "about", "hello")
-        self.assertFalse(await cab.revoke(self.cid, 999))
-        self.assertTrue(await cab.revoke(self.cid, uid))
-        self.assertIsNone(await cab.decide(rid, 1, True))
-        self.assertIsNone(await cab.metrics(self.cid, uid, 7))
+        await db.update_chat(self.cid, status="approved")
+        self.assertTrue(await cab.owned(self.cid, self.uid))
+        rid = await cab.submit(self.cid, self.uid, "about", "Текст")
         self.assertIsNone((await db.chat(self.cid))["about"])
-
-    async def test_expired_and_changed_link(self):
-        rid = await self.claim()
-        await db.run("UPDATE owner_requests SET created=0")
-        self.assertEqual(await cab.decide(rid, 1, True), "conflict")
-        rid = await self.claim()
-        await db.update_chat(self.cid, invite="https://t.me/+changed123456")
-        self.assertEqual(await cab.decide(rid, 1, True), "conflict")
+        await db.update_chat(self.cid, added_by=7)
+        self.assertEqual(await cab.decide(rid, self.admin, True), "conflict")
 
     async def test_edits_and_reimport(self):
-        await self.grant()
         for field, value in (("title","Hello"),("topic","4"),("about","Юмор"),("age","23+"),("cover_id","file")):
             old = (await db.chat(self.cid))[field]
             rid = await cab.submit(self.cid, self.uid, field, value)
@@ -91,14 +86,12 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ch["title"],ch["about"],ch["age"],ch["cover_id"],ch["topic"]), ("Hello","Юмор","23+","file",4))
 
     async def test_old_edit(self):
-        await self.grant()
         rid = await cab.submit(self.cid, self.uid, "title", "One")
         await db.update_chat(self.cid, title="Admin")
         self.assertEqual(await cab.decide(rid, 1, True), "conflict")
         self.assertEqual((await db.chat(self.cid))["title"], "Admin")
 
     async def test_invite_without_network(self):
-        await self.grant()
         for value in ("@example", "https://bad.com/t.me/+ABCDE12345", "t.me/+ABCD12345 second"):
             with self.assertRaises(ValueError):
                 await cab.submit(self.cid, self.uid, "invite", value)
@@ -114,7 +107,6 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await cab.decide(rid, 1, True), "conflict")
 
     async def test_archive_and_pin(self):
-        await self.grant()
         rid = await cab.submit(self.cid, self.uid, "archive")
         await db.pin(self.cid, 8, 1, 50, "charge")
         self.assertEqual(await cab.decide(rid, 1, True), "conflict")
@@ -127,7 +119,6 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await db.one("SELECT * FROM payments WHERE charge_id='charge'"))
 
     async def test_metrics(self):
-        await self.grant()
         for uid in (1, 1, 2):
             await db.log_view(self.cid, uid)
         await db.run("INSERT INTO card_views VALUES(?,?,?)", self.cid, 4, int(time.time())-90000)
@@ -157,12 +148,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot.rich, "edit", new_callable=AsyncMock), patch.object(bot.rich,"send",new_callable=AsyncMock), \
                 patch.object(CallbackQuery,"answer",new_callable=AsyncMock), patch.object(Message,"answer",new_callable=AsyncMock):
             await tap("mine:0")
-            await tap(f"claim:{self.cid}")
-            rid = (await db.one("SELECT id FROM owner_requests"))["id"]
-            await tap(f"oready:{rid}")
-            await tap(f"oaccept:{rid}")
-            self.assertIsNone(await cab.owned(self.cid, self.uid))
-            await cab.decide(rid, self.admin, True)
+            self.assertTrue(await cab.owned(self.cid, self.uid))
+            self.assertFalse(await db.q("SELECT * FROM owner_requests"))
             for action in ("desk:1","metrics:1:7","oedit:1","ofield:1:age","oset:1:age:23","ofield:1:title"):
                 await tap(action)
             msg = Message.model_validate({**message, "from":user, "text":"Новый заголовок"})
@@ -178,7 +165,6 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await cab.metrics(self.cid, 42, 1))["requests"], 1)
 
     async def test_registry_and_restore(self):
-        await self.grant()
         rid = await cab.submit(self.cid, self.uid, "archive")
         await cab.decide(rid, self.admin, True)
         self.assertIn("Вернуть", str(await cab.registry(0)))
@@ -202,9 +188,8 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
                     await conn.execute("INSERT INTO chats(id,added_by,status,title) VALUES(1,42,'approved','Old')")
                     await conn.commit()
                 await db.init()
-                self.assertIsNone((await db.chat(1))["manager_id"])
-                rid = await cab.submit(1, 42, "claim")
-                await cab.ready(rid, 42)
+                self.assertTrue(await cab.owned(1, 42))
+                rid = await cab.submit(1, 42, "about", "Edited")
                 await db._db.close()
                 await db.init()
                 self.assertEqual(await cab.decide(rid, self.admin, True), "accepted")

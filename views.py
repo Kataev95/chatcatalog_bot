@@ -167,13 +167,9 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
         rows.append([btn("📩 Получить ссылку", f"invitecopy:{ch['id']}"), btn("⚠️ Ссылка не работает", f"broken:{ch['id']}")])
         if ch.get("can_manage"):
             rows.append([btn("👑 Управление", f"desk:{ch['id']}")])
-        elif not ch.get("manager_id"):
-            rows.append([btn("🔑 Это мой чат", f"claim:{ch['id']}")])
     if random:
         rows.append([btn("🎲 Ещё случайный", "rnd", style="primary")])
     if admin:
-        if ch.get("manager_id"):
-            rows.append([btn(f"Отозвать доступ · {ch['manager_id']}", f"orevoke:{ch['id']}")])
         rows.append([btn("📂 Категория, возраст и описание", f"editinfo:{ch['id']}")])
         rows.append([btn("✏️ Название", f"ren:{ch['id']}"), btn("🖼 Обложка", f"pic:{ch['id']}"),
                      btn("🗑 Удалить", f"del:{ch['id']}", style="danger")])
@@ -204,7 +200,7 @@ def admin_panel(st):
     return body, kb([btn(f"📝 Модерация ({st['pending']})", "pend", style="primary")],
                     [btn("📊 Статистика", "stats"), btn("🛍 Заказы", "orders")],
                     [btn("👤 Авторы заявок", "own:0"), btn("🔗 Ссылки", "links:0")],
-                    [btn("👑 Заявки и правки", "oreview:0"), btn("🔑 Права и архив", "oregistry:0")],
+                    [btn("✏️ Правки карточек", "oreview:0"), btn("👑 Владельцы и архив", "oregistry:0")],
                     [btn("📂 Категории", "categories")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
