@@ -148,13 +148,15 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
                          btn("❌ Отклонить", f"mod:no:{ch['id']}", style="danger")],
                         [btn("✏️ Название", f"ren:{ch['id']}"), btn("🖼 Обложка", f"pic:{ch['id']}")])
     if admin and ch.get("source") == "user":
-        body += f"<footer>👤 Владелец: {profile(ch.get('owner'), ch.get('added_by'))}</footer>"
+        body += f"<footer>👤 Автор заявки: {profile(ch.get('owner'), ch.get('added_by'))}</footer>"
     likes, dislikes = int(ch.get("likes") or 0), int(ch.get("dislikes") or 0)
     rows = [
         [btn(f"👍 {likes}", f"vote:1:{ch['id']}", style="success" if my_vote == 1 else None),
          btn(f"👎 {dislikes}", f"vote:-1:{ch['id']}", style="danger" if my_vote == -1 else None)],
         [btn("↗️ Поделиться", copy=url), btn("🚀 Поднять в топ", f"pinm:{ch['id']}")],
     ] if ch.get("status") == "approved" else [[btn("↗️ Поделиться", copy=url)]]
+    if ch.get("status") == "approved":
+        rows.append([btn("⚠️ Ссылка не работает", f"broken:{ch['id']}")])
     if random:
         rows.append([btn("🎲 Ещё случайный", "rnd", style="primary")])
     if admin:
@@ -185,7 +187,7 @@ def admin_panel(st):
     )
     return body, kb([btn(f"📝 Модерация ({st['pending']})", "pend", style="primary")],
                     [btn("📊 Статистика", "stats"), btn("🛍 Заказы", "orders")],
-                    [btn("👤 Владельцы чатов", "own:0")],
+                    [btn("👤 Владельцы чатов", "own:0"), btn("🔗 Ссылки", "links:0")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
 
@@ -208,7 +210,7 @@ def pin_menu(ch, plans):
     now = "<p>📌 Сейчас чат уже в топе — новое закрепление продлит срок.</p>" if pinned(ch) else ""
     body = (
         f"<h2>🚀 Поднять «{esc(ch['title'] or 'чат')}» в топ</h2>"
-        "<p>Чат закрепится первым в «Все чаты» и «Топ» с отметкой 📌. Оплата — Telegram Stars ⭐.</p>"
+        "<p>Чат попадёт в блок закреплённых в «Все чаты» и «Топ» с отметкой 📌. Оплата — Telegram Stars ⭐.</p>"
         f"{now}"
     )
     rows = [[btn(f"📌 {days_word(d)} — {s} ⭐", f"pinb:{ch['id']}:{d}", style="primary")] for d, s in plans]
