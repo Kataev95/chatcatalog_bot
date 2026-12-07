@@ -73,6 +73,7 @@ def home(st, admin=False):
         [btn("❤️ Избранное", "fav:0"), btn("🕓 История", "hist:0")],
         [btn("👑 Мои чаты", "mine:0"), btn("➕ Добавить чат", "add", style="success")],
         [btn("🛍 Магазин услуг · Улучшения чата", "shop", style="primary")],
+        [btn("⚔️ Битва чатов", "battle", style="primary")],
         [btn("🔍 Поиск", "search")],
     ]
     if admin:
@@ -201,7 +202,7 @@ def admin_panel(st):
                     [btn("📊 Статистика", "stats"), btn("🛍 Заказы", "orders")],
                     [btn("👤 Авторы заявок", "own:0"), btn("🔗 Ссылки", "links:0")],
                     [btn("✏️ Правки карточек", "oreview:0"), btn("👑 Владельцы и архив", "oregistry:0")],
-                    [btn("📂 Категории", "categories")],
+                    [btn("📂 Категории", "categories"), btn("⚔️ Битвы", "battle:admin")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
 
