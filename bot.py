@@ -16,6 +16,9 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, MenuButto
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import db
+import battle
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import InlineKeyboardMarkup
 import cabinet as cab
 import discovery as d
 import browse_ui as ui
@@ -157,10 +160,72 @@ async def cmd_start(m: Message, state: FSMContext, command: CommandObject):
     await drop_draft(state)
     await state.clear()
     await db.touch_user(m.from_user.id, m.from_user.full_name, m.from_user.username)
+    if command.args and command.args.startswith("battle_") and command.args[7:].isdigit():
+        return await send_battle(m.chat.id, m.from_user.id, int(command.args[7:]))
     if command.args == "add":
         return await start_add(m.chat.id, state)
     await clear_old_keyboard(m.chat.id)
     await rich.send(m.chat.id, *await home_view(m.from_user.id))
+
+
+
+# ============================ ежедневная битва ============================
+async def send_battle(chat_id, uid, bid=None):
+    row = await battle.latest(bid)
+    body, markup = await battle.render(row, uid, (await bot.me()).username)
+    await bot.send_message(chat_id, body, reply_markup=InlineKeyboardMarkup.model_validate(markup))
+
+
+@r.message(Command("battle"))
+async def cmd_battle(m: Message):
+    await send_battle(m.chat.id, m.from_user.id)
+
+
+@r.callback_query(F.data.regexp(r"^battle(?::|$)"))
+async def battle_action(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Откройте бота в личных сообщениях.", show_alert=True)
+    parts = cq.data.split(":")
+    uid = cq.from_user.id
+    if len(parts) >= 2 and parts[1] == "admin":
+        if not is_admin(uid):
+            return await cq.answer("Только для администраторов", show_alert=True)
+        action = parts[2] if len(parts)>2 else ""
+        if action in ("toggle","minus","plus"):
+            if action=="toggle":
+                await battle.toggle_enabled()
+            else:
+                await battle.shift_hour(-1 if action=="minus" else 1)
+        elif action in ("askfinish","askcancel") and len(parts)==4 and parts[3].isdigit():
+            target = "finish" if action=="askfinish" else "cancel"
+            await cq.answer()
+            return await show(cq, ("<b>Подтвердите действие</b>",
+                views.kb([views.btn("Да",f"battle:admin:{target}:{parts[3]}")],
+                         [views.btn("Назад","battle:admin")])))
+        elif action in ("finish","cancel") and len(parts)==4 and parts[3].isdigit():
+            await battle.finish(int(parts[3]),cancel=action=="cancel")
+        await cq.answer()
+        return await show(cq, await battle.admin_view())
+    bid = None
+    if len(parts)==4 and parts[1]=="vote" and parts[2].isdigit() and parts[3] in ("1","2"):
+        bid = int(parts[2])
+        result = await battle.vote(bid,uid,int(parts[3]))
+        await cq.answer({"ok":"Голос принят!","already":"Вы уже голосовали.","closed":"Голосование завершено.",
+                         "invalid":"Некорректный голос."}[result],show_alert=result!="ok")
+    elif len(parts)==3 and parts[1]=="show" and parts[2].isdigit():
+        bid = int(parts[2])
+        await cq.answer()
+    elif parts==["battle"]:
+        await cq.answer()
+    else:
+        return await cq.answer("Неизвестное действие.")
+    row = await battle.latest(bid)
+    body, markup = await battle.render(row,uid,(await bot.me()).username)
+    try:
+        await cq.message.edit_text(body,reply_markup=InlineKeyboardMarkup.model_validate(markup))
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e).lower():
+            await bot.send_message(cq.message.chat.id,body,reply_markup=InlineKeyboardMarkup.model_validate(markup))
 
 
 async def clear_old_keyboard(chat_id: int):
@@ -1485,6 +1550,7 @@ async def main():
     await bot.set_my_commands([
         BotCommand(command="start", description="Главное меню"),
         BotCommand(command="mychats", description="Мои чаты и статистика"),
+        BotCommand(command="battle", description="Ежедневная битва чатов"),
         BotCommand(command="help", description="Как пользоваться"),
         BotCommand(command="cancel", description="Отменить действие"),
         BotCommand(command="notify", description="Вкл/выкл уведомления о новых чатах"),
@@ -1495,7 +1561,12 @@ async def main():
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await bot.delete_webhook(drop_pending_updates=False)
     logging.info("Bot started. Admins: %s", ADMINS)
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    battle_task = asyncio.create_task(battle.worker(bot))
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        battle_task.cancel()
+        await asyncio.gather(battle_task, return_exceptions=True)
 
 
 if __name__ == "__main__":
