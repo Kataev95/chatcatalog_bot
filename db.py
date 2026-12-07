@@ -62,6 +62,8 @@ async def init():
         CREATE INDEX IF NOT EXISTS ix_tgid ON chats(tg_id);
         CREATE TABLE IF NOT EXISTS reports(chat_id INTEGER,user_id INTEGER,PRIMARY KEY(chat_id,user_id));
     """)
+    from discovery import install
+    await install(_db, cols)
     await _db.commit()
 
 
@@ -151,7 +153,7 @@ async def update_chat(cid, **f):
 
 
 async def chat(cid):
-    return await one("SELECT * FROM chats WHERE id=?", cid)
+    return await one("SELECT c.*, t.name topic_name FROM chats c LEFT JOIN topics t ON t.id=c.topic WHERE c.id=?", cid)
 
 
 async def random_chat():
@@ -184,8 +186,12 @@ async def vote(uid, cid, v):
 
 # ---------- просмотры ----------
 async def log_view(cid, uid):
-    await run("INSERT INTO card_views(chat_id,user_id,ts) VALUES(?,?,?)", cid, uid, int(time.time()))
-    await run("UPDATE chats SET views=COALESCE(views,0)+1 WHERE id=?", cid)
+    async with transaction() as conn:
+        await conn.execute("INSERT INTO card_views(chat_id,user_id,ts) VALUES(?,?,?)", (cid, uid, int(time.time())))
+        await conn.execute("UPDATE chats SET views=COALESCE(views,0)+1 WHERE id=?", (cid,))
+        await conn.execute("INSERT OR REPLACE INTO marks(uid,kind,cid) VALUES(?,'hist',?)", (uid, cid))
+        await conn.execute("""DELETE FROM marks WHERE seq IN (SELECT seq FROM marks
+                           WHERE uid=? AND kind='hist' ORDER BY seq DESC LIMIT -1 OFFSET 30)""", (uid,))
 
 
 # ---------- закрепление ----------

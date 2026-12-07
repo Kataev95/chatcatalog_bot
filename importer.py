@@ -50,6 +50,8 @@ async def enrich(existing: dict, extra: dict):
     """Повторная пересылка поста дополняет уже добавленный чат (название, обложка, описание…)."""
     upd = {}
     for k, v in extra.items():
+        if k in ("age", "about") and existing.get(k + "_manual"):
+            continue
         cur = existing.get(k)
         if not cur or existing.get("kind") == "private_link" or k in ("cover_id", "age", "tags"):
             if cur != v:

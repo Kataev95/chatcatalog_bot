@@ -69,6 +69,8 @@ def home(st, admin=False):
     rows = [
         [btn("💬 Все чаты", "all:0", style="primary"), btn("🔥 Топ", "top:0"),
          btn("🎲 Рандом", "rnd")],
+        [btn("🎯 Для меня", "rec:0"), btn("🎛 Фильтры", "filters")],
+        [btn("❤️ Избранное", "fav:0"), btn("🕓 История", "hist:0")],
         [btn("➕ Добавить свой чат", "add", style="success")],
         [btn("🛍 Магазин услуг · Улучшения чата", "shop", style="primary")],
         [btn("🔍 Поиск", "search")],
@@ -122,10 +124,12 @@ def profile(u, uid=None):
 def card(ch, admin=False, moderation=False, random=False, my_vote=0):
     url = link(ch)
     meta = [KIND.get(ch.get("kind"), "💬 Чат")]
+    if ch.get("topic_name"):
+        meta.append(esc(ch["topic_name"]))
     if ch.get("members"):
         meta.append(f"👥 {num(ch['members'])}")
     if ch.get("age"):
-        meta.append(f"🔞 {esc(ch['age'])}")
+        meta.append(f"Возраст {esc(ch['age'])}")
     if pinned(ch):
         meta.append("📌 В топе")
     about = f"<blockquote expandable>{esc(ch['about'])}</blockquote>" if ch.get("about") else ""
@@ -143,7 +147,8 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
     )
     if moderation:
         body += f"<footer>Заявка #{ch['id']} · 👤 {profile(ch.get('owner'), ch.get('added_by'))}</footer>"
-        return body, kb([btn("✅ Одобрить + 📣 всем", f"mod:okb:{ch['id']}", style="success")],
+        return body, kb([btn("📂 Изменить данные", f"editinfo:{ch['id']}")],
+                        [btn("✅ Одобрить + 📣 всем", f"mod:okb:{ch['id']}", style="success")],
                         [btn("✅ Без рассылки", f"mod:ok:{ch['id']}"),
                          btn("❌ Отклонить", f"mod:no:{ch['id']}", style="danger")],
                         [btn("✏️ Название", f"ren:{ch['id']}"), btn("🖼 Обложка", f"pic:{ch['id']}")])
@@ -156,16 +161,20 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
         [btn("↗️ Поделиться", copy=url), btn("🚀 Поднять в топ", f"pinm:{ch['id']}")],
     ] if ch.get("status") == "approved" else [[btn("↗️ Поделиться", copy=url)]]
     if ch.get("status") == "approved":
+        marks = ch.get("marks", set())
+        rows.append([btn("💔 Убрать из избранного" if "fav" in marks else "❤️ В избранное", f"mark:fav:{ch['id']}"),
+                     btn("👁 Вернуть" if "hide" in marks else "🙈 Больше не показывать", f"mark:hide:{ch['id']}")])
         rows.append([btn("⚠️ Ссылка не работает", f"broken:{ch['id']}")])
     if random:
         rows.append([btn("🎲 Ещё случайный", "rnd", style="primary")])
     if admin:
+        rows.append([btn("📂 Категория, возраст и описание", f"editinfo:{ch['id']}")])
         rows.append([btn("✏️ Название", f"ren:{ch['id']}"), btn("🖼 Обложка", f"pic:{ch['id']}"),
                      btn("🗑 Удалить", f"del:{ch['id']}", style="danger")])
         if ch.get("status") == "approved":
             rows.append([btn("📣 Разослать всем" + (" (уже было)" if ch.get("broadcast_at") else ""),
                              f"bc:{ch['id']}")])
-    rows.append([btn("⬅️ Ко всем чатам", "all:0")])
+    rows.append([btn("⬅️ Ко всем чатам", "all:0"), btn("Меню", "home")])
     return body, kb(*rows)
 
 
@@ -188,6 +197,7 @@ def admin_panel(st):
     return body, kb([btn(f"📝 Модерация ({st['pending']})", "pend", style="primary")],
                     [btn("📊 Статистика", "stats"), btn("🛍 Заказы", "orders")],
                     [btn("👤 Владельцы чатов", "own:0"), btn("🔗 Ссылки", "links:0")],
+                    [btn("📂 Категории", "categories")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
 

@@ -135,4 +135,9 @@ def parse_post(text: str | None, entities=None) -> Post | None:
         about.append(line)
     if f.label and not title:
         title = _clean_title(f.label)
+    if not age:
+        # Standalone age labels are common in forwarded ads and titles.
+        mark = re.search(r"(?<!\d)(16|18|21|23|25|30|35)\s*\+(?!\d)", LINK_RE.sub("", text))
+        if mark:
+            age = mark[1] + "+"
     return Post(f, title=title, about="\n".join(about)[:400], age=age, tags=tags)
