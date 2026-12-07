@@ -10,8 +10,6 @@ from unittest.mock import AsyncMock, patch
 os.environ["BOT_TOKEN"] = "123456:testing"
 import bot
 import db
-import linkcheck
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 
 class Catalog(unittest.IsolatedAsyncioTestCase):
@@ -27,9 +25,6 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
             conn.executemany("INSERT INTO payments(charge_id) VALUES(?)", [("old",), ("old",)])
         await db.init()
         self.cid = await db.add_chat(tg_id=-5, username="sample", title="Test", status="approved")
-        self.api = AsyncMock()
-        self.api.get_chat.return_value = NS(id=-5, type="supergroup", photo=None)
-        self.api.get_chat_member_count.return_value = 42
 
     async def asyncTearDown(self):
         await db._db.close()
@@ -83,29 +78,14 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
             await bot.my_orders(NS(from_user=NS(id=uid), answer=AsyncMock()), state, NS(args=str(oid)))
             self.assertEqual(state.set_state.await_count, int(uid == 1))
 
-    async def check_link(self):
-        await linkcheck.check(self.api, await db.chat(self.cid))
-        return await db.chat(self.cid)
-
-    async def test_missing_and_recovery(self):
-        self.api.get_chat.side_effect = TelegramBadRequest(method=None, message="Bad Request: chat not found")
-        for expected in ("approved", "approved", "stale"):
-            self.assertEqual((await self.check_link())["status"], expected)
-        self.assertIsNone(await db.random_chat())
-        self.assertEqual((await db.search("Test"))[1], 0)
-        self.api.get_chat.side_effect = None
-        ch = await self.check_link()
-        self.assertEqual((ch["status"], ch["members"], ch["link_errors"]), ("approved", 42, 0))
-
-    async def test_reassigned(self):
-        self.api.get_chat.return_value.id = -9
-        ch = await self.check_link()
-        self.assertEqual((ch["status"], ch["tg_id"]), ("stale", -5))
-
-    async def test_retry(self):
-        self.api.get_chat.side_effect = TelegramRetryAfter(method=None, message="wait", retry_after=20)
-        self.assertEqual(await linkcheck.check(self.api, await db.chat(self.cid)), 21)
-        self.assertEqual((await db.chat(self.cid))["link_errors"], 0)
+    async def test_private_invites_stay_visible(self):
+        cid = await db.add_chat(invite="https://t.me/+old123456", status="approved", kind="private_link")
+        for uid in range(5):
+            await bot.report_link(NS(data=f"broken:{cid}", from_user=NS(id=uid), answer=AsyncMock()))
+        await db._db.close()
+        await db.init()
+        self.assertEqual((await db.chat(cid))["status"], "approved")
+        self.assertIn(cid, [row["id"] for row in (await db.list_chats())[0]])
 
     async def test_reports(self):
         cq = NS(data=f"broken:{self.cid}", from_user=NS(id=1), answer=AsyncMock())
@@ -127,8 +107,9 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
         cid = await db.add_chat(invite="https://t.me/+old123456", status="approved", kind="private_link")
         await db.run("INSERT INTO reports VALUES(?,?)", cid, 1)
         m = NS(from_user=NS(id=1), answer=AsyncMock())
-        with patch.object(bot, "is_admin", return_value=True):
+        with patch.object(bot, "is_admin", return_value=True), patch.object(bot, "resolve") as resolve:
             await bot.fix_link(m, NS(command="fixlink", args=f"{cid} https://t.me/+new123456"))
+        resolve.assert_not_called()
         self.assertEqual((await db.chat(cid))["invite"], "https://t.me/+new123456")
         self.assertFalse(await db.q("SELECT * FROM reports"))
 

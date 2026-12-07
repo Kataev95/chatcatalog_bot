@@ -53,17 +53,12 @@ async def init():
             await _db.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
     if "broadcast_at" not in cols:
         await _db.execute("ALTER TABLE chats ADD COLUMN broadcast_at INTEGER")
-    for col, typ in (("check_after", "INTEGER DEFAULT 0"), ("link_errors", "INTEGER DEFAULT 0"),
-                     ("link_issue", "TEXT"), ("checked_at", "INTEGER")):
-        if col not in cols:
-            await _db.execute(f"ALTER TABLE chats ADD COLUMN {col} {typ}")
     if "pin_end" not in pcols:
         await _db.execute("ALTER TABLE payments ADD COLUMN pin_end INTEGER")
     # Keep existing receipts, even if older versions recorded duplicates.
     await _db.executescript("""
         CREATE TABLE IF NOT EXISTS receipts(charge_id TEXT PRIMARY KEY);
         INSERT OR IGNORE INTO receipts SELECT charge_id FROM payments WHERE charge_id IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS ix_check ON chats(status,check_after);
         CREATE INDEX IF NOT EXISTS ix_tgid ON chats(tg_id);
         CREATE TABLE IF NOT EXISTS reports(chat_id INTEGER,user_id INTEGER,PRIMARY KEY(chat_id,user_id));
     """)

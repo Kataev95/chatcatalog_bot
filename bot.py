@@ -16,7 +16,6 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, MenuButto
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import db
-import linkcheck
 import shop
 import views
 from config import ADMINS, ALLOW_CHANNELS, BOT_TOKEN, PAGE_SIZE, PIN_PLANS, SOURCE_CHANNELS, is_admin
@@ -201,8 +200,6 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
                       cover_id: str | None = None):
     existing = await db.find_existing(username=f.key if f.kind == "public" else None,
                                       invite=f.key if f.kind == "invite" else None, tg_id=tg_id)
-    if existing and existing["status"] == "stale":
-        return await m.answer("Эта ссылка на проверке у администратора.")
     if (existing and existing["status"] == "draft" and existing["added_by"] != m.from_user.id
             and (existing["created_at"] or 0) > time.time() - 86400):
         return await m.answer("Другой пользователь уже оформляет заявку на этот чат.")
@@ -218,7 +215,7 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
         if existing["status"] == "approved":
             await rich.send(m.chat.id, *views.card(await db.chat(existing["id"]), is_admin(m.from_user.id)))
         return
-    wait = await m.answer("🔎 Проверяю…", reply_markup=ReplyKeyboardRemove())
+    wait = await m.answer("Оформляю карточку…", reply_markup=ReplyKeyboardRemove())
     data = await resolve(bot, f)
     await wait.delete()
     if not data:
@@ -377,7 +374,7 @@ async def finish_add(uid, chat_id, state: FSMContext):
 
 # ============================ импорт (админ) ============================
 async def start_import(chat_id, admin_id, found, source="import", extra=None):
-    msg = await rich.send(chat_id, f"<p>⏳ Нашёл ссылок: <b>{len(found)}</b>. Проверяю…</p>")
+    msg = await rich.send(chat_id, f"<p>⏳ Нашёл ссылок: <b>{len(found)}</b>. Добавляю…</p>")
     mid = msg["message_id"]
 
     async def progress(i, n):
@@ -612,7 +609,7 @@ async def report_link(cq: CallbackQuery):
     cid = int(cq.data.split(":")[1])
     _, added = await db.run("""INSERT OR IGNORE INTO reports SELECT id,? FROM chats
                             WHERE id=? AND status='approved'""", cq.from_user.id, cid)
-    await cq.answer("Передано на проверку" if added else "Уже отправлено или чат недоступен")
+    await cq.answer("Жалоба передана администратору" if added else "Уже отправлено или чат недоступен")
 
 
 @r.callback_query(F.data.startswith("links:"))
@@ -620,18 +617,14 @@ async def links_panel(cq: CallbackQuery):
     if not is_admin(cq.from_user.id):
         return await cq.answer("Только для админов")
     page = int(cq.data.split(":")[1])
-    rows = await db.q("""SELECT c.*, COUNT(r.user_id) n FROM chats c LEFT JOIN reports r ON r.chat_id=c.id
-                       WHERE c.status IN ('approved','stale') GROUP BY c.id
-                       HAVING n>0 OR c.link_issue IS NOT NULL OR c.status='stale'
-                       ORDER BY c.id LIMIT 9 OFFSET ?""", page * 8)
-    body = "<h3>🔗 Проверка ссылок</h3><p>/fixlink 15 новая_ссылка · /clearreports 15 · /del 15</p>"
+    rows = await db.q("""SELECT c.*, COUNT(r.user_id) n FROM chats c JOIN reports r ON r.chat_id=c.id
+                       WHERE c.status='approved' GROUP BY c.id ORDER BY c.id LIMIT 9 OFFSET ?""", page * 8)
+    body = "<h3>🔗 Жалобы на ссылки</h3><p>/fixlink 15 новая_ссылка · /clearreports 15 · /del 15</p>"
     if not rows:
-        body += "<p>Проблемных ссылок на этой странице нет.</p>"
+        body += "<p>На этой странице жалоб нет.</p>"
     for ch in rows[:8]:
-        issue = ch["link_issue"] or "проверить вручную"
-        status = "скрыт" if ch["status"] == "stale" else "виден"
-        body += (f"<p>#{ch['id']} · {esc((ch['title'] or '')[:50])} · {status} · жалоб {ch['n']}"
-                 f"<br>{esc(issue)} · ошибок {ch['link_errors']}<br>{esc(views.link(ch))}</p>")
+        body += (f"<p>#{ch['id']} · {esc((ch['title'] or '')[:50])} · жалоб {ch['n']}"
+                 f"<br>{esc(views.link(ch))}</p>")
     nav = []
     if page:
         nav.append(views.btn("←", f"links:{page-1}"))
@@ -651,21 +644,23 @@ async def fix_link(m: Message, command: CommandObject):
         return await m.answer("/fixlink 15 новая_ссылка или /clearreports 15")
     cid = int(args[0])
     ch = await db.chat(cid)
-    if not ch or ch["status"] not in ("approved", "stale"):
+    if not ch or ch["status"] != "approved":
         return await m.answer("Чат недоступен.")
     if command.command == "fixlink":
         found = extract(args[1]) if len(args) == 2 else []
         if len(found) != 1 or bool(ch["username"]) != (found[0].kind == "public"):
             return await m.answer("Нужна одна ссылка прежнего типа.")
-        data = await resolve(bot, found[0])
-        if not data or (ch["tg_id"] and data.get("tg_id") != ch["tg_id"]):
-            return await m.answer("Невозможно подтвердить тот же Telegram ID.")
+        if found[0].kind == "invite":
+            data = {"invite": found[0].key, "tg_id": ch["tg_id"]}
+        else:
+            data = await resolve(bot, found[0])
+            if not data or (ch["tg_id"] and data.get("tg_id") != ch["tg_id"]):
+                return await m.answer("Невозможно подтвердить тот же Telegram ID.")
         other = await db.find_existing(username=data.get("username"), invite=data.get("invite"))
         if other and other["id"] != cid:
             return await m.answer("Ссылка уже занята.")
         await db.update_chat(cid, username=data.get("username"), invite=data.get("invite"),
-                             tg_id=data.get("tg_id"), status="approved", link_errors=0,
-                             link_issue=None, check_after=int(time.time()), checked_at=None)
+                             tg_id=data.get("tg_id"))
     await db.run("DELETE FROM reports WHERE chat_id=?", cid)
     await m.answer("Ссылка обновлена, жалобы закрыты." if command.command == "fixlink" else "Жалобы закрыты.")
 
@@ -1167,12 +1162,7 @@ async def main():
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await bot.delete_webhook(drop_pending_updates=False)
     logging.info("Bot started. Admins: %s", ADMINS)
-    checker = asyncio.create_task(linkcheck.worker(bot))
-    try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        checker.cancel()
-        await asyncio.gather(checker, return_exceptions=True)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
