@@ -97,3 +97,24 @@ class BattleTests(unittest.IsolatedAsyncioTestCase):
         await battle.tick(self.now+1)
         self.assertEqual((await battle.latest())["status"],"cancelled")
         self.assertEqual((await db.chat(row["a"]))["pinned_until"],0)
+
+    async def test_participant_links_remain_after_vote_and_result(self):
+        row = await self.start()
+        public = "https://t.me/public_test_chat"
+        invite = "https://t.me/+PrivateTestInvite"
+        await db.update_chat(row["a"], username="public_test_chat")
+        await db.update_chat(row["b"], invite=invite)
+
+        async def urls():
+            current = await battle.latest(row["id"])
+            _, markup = await battle.render(current, uid=1, now=self.now)
+            return [button["url"] for buttons in markup["inline_keyboard"]
+                    for button in buttons if "url" in button]
+
+        self.assertEqual(await urls(), [public, invite])
+        await battle.vote(row["id"], 1, 1, self.now)
+        self.assertEqual(await urls(), [public, invite])
+        await battle.finish(row["id"], now=self.now+10)
+        self.assertEqual(await urls(), [public, invite])
+        await db.update_chat(row["b"], status="archived")
+        self.assertEqual(await urls(), [public])
