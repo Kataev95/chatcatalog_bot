@@ -16,6 +16,8 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, MenuButto
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import db
+import discovery as d
+import browse_ui as ui
 import shop
 import views
 from config import ADMINS, ALLOW_CHANNELS, BOT_TOKEN, PAGE_SIZE, PIN_PLANS, SOURCE_CHANNELS, is_admin
@@ -183,6 +185,8 @@ async def cmd_help(m: Message):
     await rich.send(m.chat.id,
                     "<h2>ℹ️ Как пользоваться</h2><ul>"
                     "<li>Напиши слово — найду подходящие чаты.</li>"
+                    "<li>В фильтрах выбери темы и возраст. В карточке можно сохранить или скрыть чат.</li>"
+                    "<li>Вернуть скрытые чаты можно через «Фильтры». История хранит 30 последних карточек.</li>"
                     "<li>Пришли ссылку t.me/… или @username — предложу добавить чат.</li>"
                     "<li>В любом чате набери <code>@" + esc((await bot.me()).username) + " запрос</code> — поиск инлайн.</li>"
                     "</ul>", views.kb([views.btn("⬅️ Меню", "home")]))
@@ -243,6 +247,7 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
                 "дальше — описание (о чём чат, возраст).")
     else:
         hint = f"Нашёл: <b>{esc(data['title'])}</b>. Напиши описание до 300 символов: о чём чат, возраст участников."
+    hint += " Например, «Возраст 23+» и #юмор."
     await rich.send(m.chat.id, f"<h3>✍️ Описание</h3><p>{hint}</p>", views.kb([views.btn("Пропустить", "skip")]))
 
 
@@ -278,8 +283,8 @@ async def add_about(m: Message, state: FSMContext):
     else:
         await db.update_chat(cid, about=text[:300])
     p = parse_post(text + "\n" + (views.link(ch) or ""))
-    if p and p.age:
-        await db.update_chat(cid, age=p.age)
+    if p and (p.age or p.tags):
+        await db.update_chat(cid, age=p.age or ch.get("age"), tags=p.tags or ch.get("tags"))
     await ask_photo(m.chat.id, state)
 
 
@@ -512,12 +517,117 @@ async def cmd_avatars(m: Message):
     await msg.edit_text(f"🖼 Готово: аватарки нашлись у {got} из {len(rows)}.")
 
 
+class CatalogEdit(StatesGroup):
+    text = State()
+
+
+@r.message(CatalogEdit.text, F.text, ~F.text.startswith("/"))
+async def edit_catalog_text(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return await state.clear()
+    data = await state.get_data()
+    value = m.text.strip()
+    cid = data.get("edit_about")
+    if cid:
+        if not 1 <= len(value) <= 400:
+            return await m.answer("Нужно от 1 до 400 символов. Отмена /cancel")
+        await state.clear()
+        await db.run("""UPDATE chats SET about=?,about_manual=1 WHERE id=?
+                        AND status IN ('approved','pending')""", None if value == "-" else value, cid)
+        ch = await db.chat(cid)
+        if not ch:
+            return await m.answer("Карточка удалена.")
+        return await rich.send(m.chat.id, *await ui.editor(ch))
+    key = data["edit_topic"]
+    topics = await d.topics()
+    if not 1 <= len(value) <= 26 or "\n" in value:
+        return await m.answer("Нужно название в одну строку до 26 символов. Отмена /cancel")
+    if any(name.casefold() == value.casefold() and k != key for k, name in topics.items()):
+        return await m.answer("Такая категория уже есть. Введи другое название или /cancel.")
+    if key:
+        await db.run("UPDATE OR IGNORE topics SET name=? WHERE id=?", value, key)
+    elif len(topics) < 30:
+        await db.run("INSERT OR IGNORE INTO topics(name) VALUES(?)", value)
+    else:
+        await state.clear()
+        return await m.answer("Уже есть 30 категорий.")
+    await state.clear()
+    await rich.send(m.chat.id, *await ui.manage())
+
+
+@r.callback_query(F.data.in_({"categories", "newtopic"}) |
+                  F.data.regexp(r"^(manage|renamecat|dropcat|confirmcat|editinfo|preview|topics|ages|about|settopic|setage):"))
+async def cb_catalog_admin(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id):
+        return await cq.answer("Только для администраторов", show_alert=True)
+    action, *args = cq.data.split(":")
+    key = int(args[0]) if args else 0
+    topics = await d.topics()
+    btn, kb = views.btn, views.kb
+    if await state.get_state() == CatalogEdit.text.state:
+        await state.clear()
+    if action == "categories":
+        view = await ui.manage()
+    elif action in ("manage", "renamecat", "dropcat", "confirmcat", "newtopic"):
+        if key and key not in topics:
+            return await cq.answer("Категория удалена")
+        if action in ("newtopic", "renamecat"):
+            await state.set_state(CatalogEdit.text)
+            await state.set_data({"edit_topic": key})
+            await cq.answer()
+            return await cq.message.answer("Пришли название категории до 26 символов. Отмена /cancel")
+        if action == "manage":
+            view = (f"<h3>{esc(topics[key])}</h3>", kb([btn("Переименовать", f"renamecat:{key}")],
+                    [btn("Удалить", f"dropcat:{key}")] if key > len(d.TOPICS) else [],
+                    [btn("Назад", "categories")]))
+        elif action == "dropcat":
+            view = ("<p>Удалить категорию? Чаты сохранятся, их темы определятся автоматически.</p>",
+                    kb([btn("Удалить", f"confirmcat:{key}", style="danger"), btn("Назад", "categories")]))
+        else:
+            await d.remove_topic(key)
+            view = await ui.manage()
+    else:
+        ch = await db.chat(key)
+        if not ch or ch["status"] not in ("pending", "approved"):
+            return await cq.answer("Карточка недоступна")
+        if action == "about":
+            await state.set_state(CatalogEdit.text)
+            await state.set_data({"edit_about": key})
+            await cq.answer()
+            return await cq.message.answer("Пришли описание до 400 символов или «-», чтобы убрать. Отмена /cancel")
+        if action == "preview":
+            view = (views.card(await with_owner(ch), moderation=True) if ch["status"] == "pending"
+                    else await personal_card(ch, cq.from_user.id))
+        elif action in ("topics", "ages"):
+            is_topic = action == "topics"
+            options = {**topics, 0: "Авто по тексту"} if is_topic else ui.AGES
+            prefix = "settopic" if is_topic else "setage"
+            view = ("<h3>Выбери категорию</h3>" if is_topic else "<h3>Выбери возраст</h3>",
+                    kb(*ui.pairs([btn(label, f"{prefix}:{key}:{val}") for val, label in options.items()]),
+                       [btn("Назад", f"editinfo:{key}")]))
+        else:
+            if action == "settopic":
+                val = int(args[1])
+                if val and val not in topics:
+                    return await cq.answer("Категория недоступна")
+                await db.run("""UPDATE chats SET topic=COALESCE(NULLIF(?,0),topic_of(title,about,tags)),
+                             topic_manual=? WHERE id=? AND (?=0 OR EXISTS(SELECT 1 FROM topics WHERE id=?))""",
+                             val, int(bool(val)), key, val, val)
+            elif action == "setage":
+                val = int(args[1])
+                if val not in ui.AGES:
+                    return await cq.answer("Возраст недоступен")
+                await db.update_chat(key, age=ui.AGES[val] if val else None, age_manual=1)
+            view = await ui.editor(await db.chat(key))
+    await show(cq, view)
+    await cq.answer()
+
+
 # ============================ поиск / ссылки в свободном тексте ============================
 async def do_search(m: Message, state: FSMContext, query: str):
     await state.set_state(None)
     await state.update_data(q=query)
-    rows, total = await db.search(query, 0, PAGE_SIZE)
-    await rich.send(m.chat.id, *views.chat_table(f"🔍 «{query}»", rows, total, 0, PAGE_SIZE, "s", back="home"))
+    await rich.send(m.chat.id, *await ui.listing(m.from_user.id, "s", text=query))
 
 
 @r.message(Srch.waiting, F.text)
@@ -553,42 +663,64 @@ async def cb_home(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
 
 
-@r.callback_query(F.data.startswith("all:"))
-async def cb_all(cq: CallbackQuery):
-    page = int(cq.data.split(":")[1])
-    rows, total = await db.list_chats(offset=page * PAGE_SIZE, limit=PAGE_SIZE)
-    await show(cq, views.chat_table("💬 Все чаты · новые сверху", rows, total, page, PAGE_SIZE, "all"))
+@r.callback_query(F.data.regexp(r"^(all|top|s|fav|hist|rec|hide):[0-9]+$"))
+async def cb_listing(cq: CallbackQuery, state: FSMContext):
+    mode, page = cq.data.split(":")
+    query = (await state.get_data()).get("q", "") if mode == "s" else ""
+    await show(cq, await ui.listing(cq.from_user.id, mode, int(page), query))
     await cq.answer()
 
 
-@r.callback_query(F.data.startswith("top:"))
-async def cb_top(cq: CallbackQuery):
-    page = int(cq.data.split(":")[1])
-    rows, total = await db.list_chats(offset=page * PAGE_SIZE, limit=PAGE_SIZE, order=db.ORDER_TOP)
-    await show(cq, views.chat_table("🔥 Топ по рейтингу", rows, total, page, PAGE_SIZE, "top"))
+@r.callback_query(F.data.in_({"filters", "resetfilters"}) | F.data.startswith("pick:"))
+async def cb_filters(cq: CallbackQuery):
+    uid = cq.from_user.id
+    if cq.data == "resetfilters":
+        await db.run("DELETE FROM filters WHERE uid=?", uid)
+    elif cq.data.startswith("pick:"):
+        _, field, val = cq.data.split(":")
+        options = await d.topics() if field == "topic" else ui.AGES
+        if field not in ("age", "topic") or int(val) not in options:
+            return await cq.answer("Обнови список фильтров")
+        await d.toggle_filter(uid, field, int(val))
+    await show(cq, await ui.filters(uid))
     await cq.answer()
 
 
-@r.callback_query(F.data == "rnd")
-async def cb_random(cq: CallbackQuery):
-    ch = await db.random_chat()
-    if not ch:
-        return await cq.answer("В каталоге пока нет чатов", show_alert=True)
-    await db.log_view(ch["id"], cq.from_user.id)
-    if is_admin(cq.from_user.id):
+@r.callback_query(F.data.in_({"clearhist", "clearhistok"}))
+async def cb_clear(cq: CallbackQuery):
+    if cq.data == "clearhistok":
+        await db.run("DELETE FROM marks WHERE uid=? AND kind='hist'", cq.from_user.id)
+        await show(cq, await ui.listing(cq.from_user.id, "hist"))
+    else:
+        await show(cq, ("<p>Очистить историю просмотров? Избранное сохранится.</p>",
+                        views.kb([views.btn("Очистить", "clearhistok", style="danger"),
+                                  views.btn("Отмена", "hist:0")])))
+    await cq.answer()
+
+
+async def personal_card(ch, uid, random=False):
+    await d.decorate(ch, uid)
+    if is_admin(uid):
         await with_owner(ch)
-    await rich.send(cq.message.chat.id, *views.card(ch, admin=is_admin(cq.from_user.id), random=True,
-                                                    my_vote=await db.my_vote(cq.from_user.id, ch["id"])))
+    return views.card(ch, admin=is_admin(uid), random=random, my_vote=await db.my_vote(uid, ch["id"]))
+
+
+@r.callback_query(F.data.in_({"rnd", "rndagain"}))
+async def cb_random(cq: CallbackQuery):
+    uid = cq.from_user.id
+    if cq.data == "rndagain":
+        await db.run("DELETE FROM marks WHERE uid=? AND kind='seen'", uid)
+    ch = await d.draw(uid)
+    if not ch:
+        _, total, _ = await d.browse(uid, "all", size=1)
+        msg = "Все подходящие чаты уже показаны." if total else "Подходящих чатов нет. Измени фильтры или верни скрытые чаты."
+        await cq.answer()
+        return await rich.send(cq.message.chat.id, f"<p>{msg}</p>", views.kb(
+            [views.btn("🎲 Начать заново", "rndagain")] if total else [],
+            [views.btn("🎛 Фильтры", "filters"), views.btn("Меню", "home")]))
+    await rich.send(cq.message.chat.id, *await personal_card(ch, uid, random=True))
+    await db.log_view(ch["id"], uid)
     await cq.answer("🎲")
-
-
-@r.callback_query(F.data.startswith("s:"))
-async def cb_search_page(cq: CallbackQuery, state: FSMContext):
-    page = int(cq.data.split(":")[1])
-    q = (await state.get_data()).get("q", "")
-    rows, total = await db.search(q, page * PAGE_SIZE, PAGE_SIZE)
-    await show(cq, views.chat_table(f"🔍 «{q}»", rows, total, page, PAGE_SIZE, "s", back="home"))
-    await cq.answer()
 
 
 @r.callback_query(F.data.startswith("card:"))
@@ -596,12 +728,36 @@ async def cb_card(cq: CallbackQuery):
     ch = await db.chat(int(cq.data.split(":")[1]))
     if not ch or ch["status"] != "approved":
         return await cq.answer("Карточка недоступна", show_alert=True)
+    await rich.send(cq.message.chat.id, *await personal_card(ch, cq.from_user.id))
     await db.log_view(ch["id"], cq.from_user.id)
-    if is_admin(cq.from_user.id):
-        await with_owner(ch)
-    await rich.send(cq.message.chat.id, *views.card(ch, admin=is_admin(cq.from_user.id),
-                                                    my_vote=await db.my_vote(cq.from_user.id, ch["id"])))
     await cq.answer()
+
+
+@r.callback_query(F.data.regexp(r"^mark:(fav|hide):[0-9]+$"))
+async def cb_mark(cq: CallbackQuery):
+    _, kind, cid = cq.data.split(":")
+    ch = await db.chat(int(cid))
+    if not ch or ch["status"] != "approved":
+        return await cq.answer("Карточка недоступна")
+    active = await d.toggle(cq.from_user.id, kind, ch["id"])
+    if kind == "fav":
+        msg = "Добавлено в избранное" if active else "Убрано из избранного"
+    else:
+        msg = "Скрыто. Вернуть можно через «Фильтры»." if active else "Чат снова виден"
+    await cq.answer(msg)
+    await refresh_buttons(cq, ch)
+
+
+async def refresh_buttons(cq, ch):
+    mk = cq.message.reply_markup
+    rnd = bool(mk) and any(x.callback_data == "rnd" for row in mk.inline_keyboard for x in row)
+    _, kb = await personal_card(ch, cq.from_user.id, random=rnd)
+    try:
+        await rich.call("editMessageReplyMarkup", chat_id=cq.message.chat.id,
+                        message_id=cq.message.message_id, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logging.warning("card edit: %s", e)
 
 
 @r.callback_query(F.data.startswith("broken:"))
@@ -674,15 +830,7 @@ async def cb_vote(cq: CallbackQuery):
         return await cq.answer("Чат удалён", show_alert=True)
     new = await db.vote(cq.from_user.id, ch["id"], int(v))
     ch = await db.chat(ch["id"])
-    mk = cq.message.reply_markup
-    rnd = bool(mk) and any(x.callback_data == "rnd" for row in mk.inline_keyboard for x in row)
-    _, kb = views.card(ch, admin=is_admin(cq.from_user.id), random=rnd, my_vote=new)
-    try:
-        await rich.call("editMessageReplyMarkup", chat_id=cq.message.chat.id,
-                        message_id=cq.message.message_id, reply_markup=kb)
-    except Exception as e:
-        if "not modified" not in str(e).lower():
-            logging.warning("vote edit: %s", e)
+    await refresh_buttons(cq, ch)
     await cq.answer({1: "👍 Нравится", -1: "👎 Не нравится", 0: "Голос снят"}[new])
 
 
@@ -1077,7 +1225,8 @@ def start_broadcast(ch, admin_id):
 async def broadcast_chat(ch, admin_id):
     await db.update_chat(ch["id"], broadcast_at=int(time.time()))
     body, kb = views.new_chat_post(ch)
-    users = await db.audience(exclude={ch.get("added_by")})
+    hidden = await db.q("SELECT uid FROM marks WHERE kind='hide' AND cid=?", ch["id"])
+    users = await db.audience(exclude={ch.get("added_by")} | {r["uid"] for r in hidden})
     sent = failed = 0
     for uid in users:
         for attempt in range(3):
@@ -1130,7 +1279,7 @@ async def cmd_notify(m: Message):
 @dp.inline_query()
 async def inline(iq: InlineQuery):
     q = iq.query.strip()
-    rows = (await db.search(q, 0, 20))[0] if q else (await db.list_chats(limit=20))[0]
+    rows, _, _ = await d.browse(iq.from_user.id, "s" if q else "all", size=20, text=q)
     results = []
     for ch in rows:
         url = views.link(ch)
@@ -1141,7 +1290,7 @@ async def inline(iq: InlineQuery):
             input_message_content=InputTextMessageContent(
                 message_text=f"<b>{esc(ch['title'])}</b>\n{esc((ch['about'] or '')[:300])}\n\n👉 {esc(url)}",
                 parse_mode="HTML")))
-    await iq.answer(results, cache_time=30, is_personal=False)
+    await iq.answer(results, cache_time=0, is_personal=True)
 
 
 # ============================ run ============================
