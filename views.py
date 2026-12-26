@@ -20,6 +20,8 @@ def link(ch) -> str:
 
 def photo_ref(ch) -> str:
     """Ссылка на фото чата для rich-сообщения; сам файл подставит tgrich через resolver."""
+    if ch.get("feed_cover") and not ch.get("cover_id"):
+        return f"tg://photo?id=feed{ch['id']}"
     return f"tg://photo?id=chat{ch['id']}" if (ch.get("cover_id") or ch.get("photo_id") or ch.get("avatar_id")) else ""
 
 

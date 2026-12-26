@@ -91,13 +91,16 @@ CANCEL = "❌ Отмена"
 # ============================ фото ============================
 async def media_resolver(mid: str):
     """tg://photo?id=chat15 -> file_id (обложка/кэш) или байты аватарки для загрузки."""
-    if not mid.startswith("chat") or not mid[4:].isdigit():
+    if not mid.startswith(("chat", "feed")) or not mid[4:].isdigit():
         return None
     ch = await db.chat(int(mid[4:]))
     if not ch:
         return None
     if ch.get("cover_id"):
         return "file_id", ch["cover_id"]
+    if mid.startswith("feed"):
+        image = await db.one("SELECT jpeg FROM feed_covers WHERE cid=?", ch["id"])
+        return ("bytes", image["jpeg"]) if image else None
     if ch.get("photo_id"):
         return "file_id", ch["photo_id"]
     for attempt in range(2):
@@ -120,6 +123,10 @@ async def media_resolver(mid: str):
 
 
 async def media_uploaded(mid: str, file_id: str):
+    if mid.startswith("feed"):
+        await db.run("UPDATE chats SET cover_id=? WHERE id=? AND feed_cover=1 AND cover_id IS NULL",
+                     file_id, int(mid[4:]))
+        return
     await db.update_chat(int(mid[4:]), photo_id=file_id)
 
 
@@ -695,7 +702,7 @@ async def add_photo_keep(cq: CallbackQuery, state: FSMContext):
 async def pic_set(m: Message, state: FSMContext):
     cid = (await state.get_data())["pic_chat"]
     await state.clear()
-    await db.update_chat(cid, cover_id=m.photo[-1].file_id)
+    await db.update_chat(cid, cover_id=m.photo[-1].file_id, cover_id_manual=1)
     await rich.send(m.chat.id, *views.card(await db.chat(cid), admin=True))
 
 
@@ -703,7 +710,7 @@ async def pic_set(m: Message, state: FSMContext):
 async def pic_reset(m: Message, state: FSMContext):
     cid = (await state.get_data())["pic_chat"]
     await state.clear()
-    await db.update_chat(cid, cover_id=None)
+    await db.update_chat(cid, cover_id=None, cover_id_manual=1)
     await rich.send(m.chat.id, *views.card(await db.chat(cid), admin=True))
 
 

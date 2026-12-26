@@ -103,6 +103,97 @@ class Feed(unittest.IsolatedAsyncioTestCase):
         msg.message += "\n@myfeed t.me/+TokenABC t.me/+79123456789"
         self.assertEqual([x.key for x in ub.links(msg, "myfeed")[0]], ["samplegroup", "https://t.me/+TokenABC"])
 
+    def photo_post(self, mid, text):
+        msg = message(mid, text)
+        photo = types.Photo(1, 2, b"", None, [types.PhotoSize("x", 800, 800, 80000)], 2)
+        msg.media = types.MessageMediaPhoto(photo=photo)
+        return msg
+
+    async def test_feed_covers_public_private_collage_and_cache(self):
+        await ub.add_source("@myfeed")
+        self.chat.photo = NS(big_file_id="avatar")
+        self.history = [self.photo_post(1, "@samplegroup"),
+                        self.photo_post(2, "Зазеркалье\nt.me/+TokenABC\nВозраст пользователей: 30+\n#Общение")]
+        images = [b"\xff\xd8\xffpublic", b"\xff\xd8\xffprivate"]
+        self.client.download_media.side_effect = images
+        await self.run_cycle()
+        self.assertEqual(self.client.download_media.await_count, 2)
+        await db.close()
+        await db.init()
+        rows = await db.q("SELECT * FROM chats ORDER BY id")
+        self.assertEqual(rows[1]["age"], "30+")
+        self.assertIn("С обложкой в каталоге 2", (await ub.panel())[0])
+        body = (await bot.ui.listing(25, "all"))[0]
+        self.assertIn("<tg-collage>", body)
+        for ch, img in zip(rows, images):
+            mid = f"feed{ch['id']}"
+            self.assertIn(mid, body)
+            card = bot.views.card(ch)[0]
+            self.assertIn(mid, card)
+            _, _, files, uploaded = await bot.rich._media(card)
+            self.assertEqual(files[mid][1], img)
+            result = {"rich_message": {"blocks": [{"type":"photo", "photo":[{"file_id":mid+"-cache"}]}]}}
+            await bot.rich._cache(result, card, uploaded)
+            self.assertEqual(await bot.media_resolver(f"chat{ch['id']}"), ("file_id", mid+"-cache"))
+        self.assertFalse(await db.q("SELECT * FROM feed_covers"))
+        self.assertIn("С обложкой в каталоге 2", (await ub.panel())[0])
+        await db.update_chat(rows[0]["id"], cover_id=None)
+        self.assertFalse((await db.chat(rows[0]["id"]))["feed_cover"])
+
+    async def test_backfill_only_matching_approved_source_and_no_reimport(self):
+        await ub.add_source("@myfeed")
+        await db.run("UPDATE feed_sources SET cursor=50,peer=10,posts=12,published=4")
+        await db.run("ALTER TABLE feed_sources DROP COLUMN covers_checked")
+        await db.run("DROP TRIGGER feed_cover_cached")
+        await db.run("ALTER TABLE chats DROP COLUMN feed_cover")
+        await db.close()
+        await db.init()
+        for idx in range(1, 6):
+            await db.add_chat(invite=f"https://t.me/+TokenABC{idx}", source="@other" if idx==2 else "@myfeed",
+                              added_by=11 if idx==3 else 0, status="approved", kind="private_link",
+                              cover_id="manual" if idx==4 else None, cover_id_manual=int(idx==5))
+        self.client.get_messages.side_effect = None
+        self.client.get_messages.return_value = [self.photo_post(i, f"t.me/+TokenABC{i}") for i in range(1, 6)]
+        self.client.download_media.return_value = b"\xff\xd8\xffpic"
+        await self.run_cycle()
+        await self.run_cycle()
+        self.client.get_messages.assert_awaited_once()
+        self.client.download_media.assert_awaited_once()
+        self.client.assert_not_awaited()
+        s = await self.source()
+        self.assertEqual((s["cursor"], s["posts"], s["published"]), (50,12,4))
+        rows = await db.q("SELECT * FROM chats ORDER BY id")
+        self.assertEqual([x["feed_cover"] for x in rows], [1,0,0,0,0])
+        self.assertEqual(rows[3]["cover_id"], "manual")
+        await db.update_chat(rows[0]["id"], cover_id="edited")
+        await bot.media_uploaded(f"feed{rows[0]['id']}", "late")
+        self.assertEqual((await db.chat(rows[0]["id"]))["cover_id"], "edited")
+        self.assertFalse(await db.q("SELECT * FROM feed_covers"))
+
+    async def test_no_protected_ambiguous_or_failed_photos(self):
+        await ub.add_source("myfeed")
+        self.history = [self.photo_post(i, f"t.me/+TokenABC{i}") for i in range(1,5)]
+        self.history[0].noforwards = True
+        self.history[1].media.spoiler = True
+        self.history[2].message += " @samplegroup"
+        self.client.download_media.side_effect = TimeoutError()
+        await self.run_cycle()
+        self.client.download_media.assert_awaited_once()
+        self.assertEqual((await self.source())["published"], 5)
+        self.assertFalse(await db.q("SELECT * FROM feed_covers"))
+
+    async def test_photo_flood_wait_resumes_then_cleans_up(self):
+        await ub.add_source("myfeed all")
+        self.history = [self.photo_post(10, "t.me/+TokenABC")]
+        self.client.download_media.side_effect = [errors.FloodWaitError(None, capture=15), b"\xff\xd8\xffabc"]
+        with self.assertRaises(errors.FloodWaitError):
+            await self.run_cycle()
+        self.assertEqual((await self.source())["cursor"], 0)
+        await self.run_cycle()
+        self.assertEqual(len(await db.q("SELECT * FROM feed_covers")), 1)
+        await db.run("DELETE FROM chats")
+        self.assertFalse(await db.q("SELECT * FROM feed_covers"))
+
     async def test_public_and_private_go_live_once(self):
         await ub.add_source("@myfeed")
         self.history = [message(4, "Клуб\nt.me/samplegroup\nВозраст: 18+\n#Общение"),

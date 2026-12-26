@@ -25,6 +25,7 @@ from linkparser import Found, USERNAME, extract, parse_post
 INTERVAL = 300
 BATCH = 100
 MAX_SOURCES = 10
+MAX_COVER = 512 * 1024
 log = logging.getLogger(__name__)
 
 
@@ -161,6 +162,23 @@ async def install(conn):
             in_progress INTEGER, next_link INTEGER DEFAULT 0,
             posts INTEGER DEFAULT 0, published INTEGER DEFAULT 0,
             skipped INTEGER DEFAULT 0, checked INTEGER, issue TEXT);
+        CREATE TABLE IF NOT EXISTS feed_covers(cid INTEGER PRIMARY KEY, jpeg BLOB NOT NULL);
+    """)
+    cols = {r[1] for r in await conn.execute_fetchall("PRAGMA table_info(chats)")}
+    if "feed_cover" not in cols:
+        await conn.execute("ALTER TABLE chats ADD COLUMN feed_cover INTEGER DEFAULT 0")
+    cols = {r[1] for r in await conn.execute_fetchall("PRAGMA table_info(feed_sources)")}
+    if "covers_checked" not in cols:
+        await conn.execute("ALTER TABLE feed_sources ADD COLUMN covers_checked INTEGER DEFAULT 0")
+    await conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS feed_cover_deleted AFTER DELETE ON chats BEGIN
+            DELETE FROM feed_covers WHERE cid=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS feed_cover_cached AFTER UPDATE OF cover_id ON chats
+        WHEN OLD.feed_cover=1 BEGIN
+            UPDATE chats SET feed_cover=0 WHERE id=OLD.id;
+            DELETE FROM feed_covers WHERE cid=OLD.id;
+        END;
     """)
 
 
@@ -257,7 +275,70 @@ async def candidate(bot, client, link, extra):
     return data
 
 
-async def save_step(source, mid, index, total, card):
+async def post_cover(client, msg):
+    media = getattr(msg, "media", None)
+    if (getattr(msg, "noforwards", False) or not isinstance(media, types.MessageMediaPhoto)
+            or media.ttl_seconds or media.spoiler or not isinstance(media.photo, types.Photo)):
+        return None
+    sizes = []
+    for size in media.photo.sizes:
+        if isinstance(size, types.PhotoSizeProgressive):
+            length = max(size.sizes, default=0)
+        elif isinstance(size, types.PhotoSize):
+            length = size.size
+        else:
+            continue
+        if max(size.w, size.h) <= 1280 and 0 < length <= MAX_COVER:
+            sizes.append(size)
+    if not sizes:
+        return None
+    thumb = max(sizes, key=lambda s: s.w * s.h)
+    try:
+        await asyncio.sleep(1)
+        data = await asyncio.wait_for(client.download_media(media, file=bytes, thumb=thumb.type), 20)
+    except (errors.FloodError, errors.UnauthorizedError, errors.AuthKeyError):
+        raise
+    except Exception as exc:
+        log.info("Post cover unavailable: %s", type(exc).__name__)
+        return None
+    if isinstance(data, bytes) and data.startswith(b"\xff\xd8\xff") and len(data) <= MAX_COVER:
+        return data
+
+
+async def store_cover(conn, cid, jpeg):
+    await conn.execute("INSERT INTO feed_covers(cid,jpeg) VALUES(?,?)", (cid, jpeg))
+    await conn.execute("UPDATE chats SET feed_cover=1 WHERE id=?", (cid,))
+
+
+async def backfill_covers(client, channel, source):
+    """Only revisit already processed posts. Never move the import cursor or create cards."""
+    origin = "@" + source["name"]
+    eligible = """source=? AND added_by=0 AND status='approved' AND cover_id IS NULL
+                  AND feed_cover=0 AND COALESCE(cover_id_manual,0)=0"""
+    rows = await db.q("SELECT id,username,invite FROM chats WHERE " + eligible, origin)
+    missing = {(r["username"] or "").lower() or r["invite"]: r for r in rows}
+    if missing and source["cursor"]:
+        posts = await client.get_messages(channel, limit=BATCH, max_id=source["cursor"] + 1)
+        for msg in posts:
+            found, _ = links(msg, source["name"])
+            if len(found) != 1 or found[0].key not in missing:
+                continue
+            jpeg = await post_cover(client, msg)
+            if not jpeg:
+                continue
+            ch = missing.pop(found[0].key)
+            async with db.transaction() as conn:
+                if await conn.execute_fetchall("SELECT id FROM chats WHERE " + eligible + """
+                        AND id=? AND username IS ? AND invite IS ?
+                        AND EXISTS(SELECT 1 FROM feed_sources WHERE id=?)""",
+                        (origin, ch["id"], ch["username"], ch["invite"], source["id"])):
+                    await store_cover(conn, ch["id"], jpeg)
+            if not missing:
+                break
+    await db.run("UPDATE feed_sources SET covers_checked=1 WHERE id=?", source["id"])
+
+
+async def save_step(source, mid, index, total, card, jpeg=None):
     """Commit cards, counters and cursor together. A removed source cannot publish."""
     async with db.transaction() as conn:
         sid = source["id"]
@@ -276,6 +357,8 @@ async def save_step(source, mid, index, total, card):
                 """, dict.fromkeys(("tg_id", "username", "invite", "avatar_id", "age", "tags", "about"))
                 | card | {"source": "@" + source["name"], "created_at": int(time.time())})
             added = cur.rowcount
+            if added and jpeg:
+                await store_cover(conn, cur.lastrowid, jpeg)
         done = index + 1 >= total
         await conn.execute("""UPDATE feed_sources SET cursor=COALESCE(?,cursor),
             in_progress=?,next_link=?,posts=posts+?,published=published+?,
@@ -303,7 +386,9 @@ async def scan(bot, client, source):
             recent = await client.get_messages(channel, limit=max(1, depth))
             if recent:
                 cursor = recent[-1].id - 1 if depth else recent[0].id
-        await db.run("UPDATE feed_sources SET peer=?,cursor=? WHERE id=?", channel.id, cursor, source["id"])
+        await db.run("UPDATE feed_sources SET peer=?,cursor=?,covers_checked=1 WHERE id=?", channel.id, cursor, source["id"])
+    elif not source["covers_checked"]:
+        await backfill_covers(client, channel, source)
     async for msg in client.iter_messages(channel, min_id=cursor, reverse=True, limit=BATCH):
         found, extra = links(msg, source["name"])
         # A long list can hit FloodWait midway. Resume from its first unfinished link.
@@ -313,7 +398,8 @@ async def scan(bot, client, source):
                 return
         for index in range(start, len(found)):
             card = await candidate(bot, client, found[index], extra)
-            if not await save_step(source, msg.id, index, len(found), card):
+            jpeg = await post_cover(client, msg) if card and len(found) == 1 else None
+            if not await save_step(source, msg.id, index, len(found), card, jpeg):
                 return
     await db.run("UPDATE feed_sources SET checked=?, issue=NULL WHERE id=?", int(time.time()), source["id"])
 
@@ -413,7 +499,10 @@ reader = Reader()
 
 async def panel():
     from views import kb, btn, esc
-    sources = await db.q("SELECT * FROM feed_sources ORDER BY id")
+    sources = await db.q("""SELECT f.*, COALESCE(c.covers,0) covers FROM feed_sources f
+        LEFT JOIN (SELECT source, COUNT(*) covers FROM chats WHERE added_by=0 AND status='approved'
+                   AND (feed_cover=1 OR cover_id IS NOT NULL) GROUP BY source) c
+        ON c.source='@'||f.name ORDER BY f.id""")
     enabled = (await db.one("SELECT enabled FROM feed_settings"))["enabled"]
     body = (f"<h2>📡 Юзербот</h2><p>{esc(reader.status)}</p>"
             "<p>Автопубликация открытых и закрытых групп после проверки в Telegram. Аккаунт в группы не вступает.</p>"
@@ -431,7 +520,7 @@ async def panel():
                                 if s["checked"] else "Ожидает проверки")
         body += (f"<p><b>@{esc(s['name'])}</b> · {esc(detail)}<br/>"
                  f"Постов {s['posts']} · опубликовано {s['published']} · "
-                 f"пропущено ссылок {s['skipped']}</p>")
+                 f"пропущено ссылок {s['skipped']}<br/>С обложкой в каталоге {s['covers']}</p>")
         rows.append([btn(f"Убрать @{s['name']}", f"feed:remove:{s['id']}")])
     rows.append([btn("⬅️ Админка", "adm")])
     return body, kb(*rows)
