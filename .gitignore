@@ -6,3 +6,7 @@ links.txt
 avatars/
 
 data/
+
+*.session-*
+*.session.*
+*.db-*

@@ -68,6 +68,8 @@ async def init():
     await cabinet.install(_db, cols)
     import battle
     await battle.install(_db)
+    import userbot
+    await userbot.install(_db)
     await _db.commit()
 
 

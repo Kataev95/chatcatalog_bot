@@ -23,6 +23,7 @@ import cabinet as cab
 import discovery as d
 import browse_ui as ui
 import shop
+import userbot
 import views
 from config import ADMINS, ALLOW_CHANNELS, BOT_TOKEN, PAGE_SIZE, PIN_PLANS, SOURCE_CHANNELS, is_admin
 from importer import post_fields, resolve, run_import
@@ -244,6 +245,70 @@ async def cmd_cancel(m: Message, state: FSMContext):
     await state.clear()
     await m.answer("Отменено.", reply_markup=ReplyKeyboardRemove())
     await rich.send(m.chat.id, *await home_view(m.from_user.id))
+
+
+# ============================ автоимпорт через аккаунт ============================
+class FeedInput(StatesGroup):
+    source = State()
+
+
+@r.message(FeedInput.source, F.text, ~F.text.startswith("/"))
+async def feed_input(m: Message, state: FSMContext):
+    if not userbot.owner(m.from_user.id) or m.chat.type != "private":
+        return
+    await state.clear()
+    await m.answer(await userbot.add_source(m.text))
+    userbot.reader.wake.set()
+    await rich.send(m.chat.id, *await userbot.panel())
+
+
+@r.message(Command("userbot", "source"))
+async def cmd_userbot(m: Message, state: FSMContext, command: CommandObject):
+    if not userbot.owner(m.from_user.id) or m.chat.type != "private":
+        return
+    await drop_draft(state)
+    await state.clear()
+    if command.command.lower() == "source":
+        result = await userbot.add_source(command.args or "")
+        await m.answer(result)
+        userbot.reader.wake.set()
+    await rich.send(m.chat.id, *await userbot.panel())
+
+
+@r.callback_query(F.data.startswith("feed:"))
+async def cb_feed(cq: CallbackQuery, state: FSMContext):
+    if not userbot.owner(cq.from_user.id) or not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Доступ только владельцу. Проверь USERBOT_OWNER_ID и ADMINS.", show_alert=True)
+    await drop_draft(state)
+    await state.clear()
+    action = cq.data.split(":")[1]
+    if action == "add":
+        await state.set_state(FeedInput.source)
+        await cq.answer()
+        return await show(cq, (
+            "<h3>Добавить публичный канал</h3>"
+            "<p>Пришли @имя или ссылку t.me на канал-подборку. Можно указать глубину импорта.</p>"
+            "<p><code>@channel</code> — последние 100 постов и новые<br/>"
+            "<code>@channel 0</code> — только новые с первой проверки<br/>"
+            "<code>@channel all</code> — вся история порциями</p>"
+            "<p>Если импорт включён, проверка начнётся автоматически.</p>",
+            views.kb([views.btn("Назад", "feed:show")])))
+    if action in ("remove", "confirm") and cq.data.split(":")[-1].isdigit():
+        sid = int(cq.data.split(":")[-1])
+        source = await db.one("SELECT name FROM feed_sources WHERE id=?", sid)
+        if source and action == "remove":
+            await cq.answer()
+            return await show(cq, (
+                f"<p>Убрать @{esc(source['name'])} и сбросить позицию? Карточки останутся в каталоге.</p>",
+                views.kb([views.btn("Убрать", f"feed:confirm:{sid}", style="danger"),
+                          views.btn("Назад", "feed:show")])))
+        await db.run("DELETE FROM feed_sources WHERE id=?", sid)
+    elif action in ("on", "off"):
+        await userbot.reader.switch(bot, action == "on")
+    elif action == "scan":
+        userbot.reader.wake.set()
+    await cq.answer("Запрос принят" if action in ("scan", "on") else None)
+    await show(cq, await userbot.panel())
 
 
 class OwnerInput(StatesGroup):
@@ -1387,6 +1452,8 @@ async def cb_admin(cq: CallbackQuery, state: FSMContext):
         return await cq.answer("Только для админов", show_alert=True)
     d = cq.data
     if d == "adm":
+        if await state.get_state() == FeedInput.source.state:
+            await state.clear()
         await show(cq, views.admin_panel(await db.stats()))
     elif d == "stats":
         await show(cq, views.stats_view(await db.full_stats()))
@@ -1561,11 +1628,14 @@ async def main():
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     await bot.delete_webhook(drop_pending_updates=False)
     logging.info("Bot started. Admins: %s", ADMINS)
+    if any(userbot.owner(uid) for uid in ADMINS) and (await db.one("SELECT enabled FROM feed_settings"))["enabled"]:
+        await userbot.reader.switch(bot, True)
     battle_task = asyncio.create_task(battle.worker(bot))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         battle_task.cancel()
+        await userbot.reader.close()
         await asyncio.gather(battle_task, return_exceptions=True)
 
 

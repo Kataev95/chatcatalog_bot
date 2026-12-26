@@ -11,7 +11,7 @@ from linkparser import Found, Post
 log = logging.getLogger("import")
 
 
-async def resolve(bot: Bot, f: Found) -> dict | None:
+async def resolve(bot: Bot, f: Found, *, propagate_retry=False) -> dict | None:
     """Возвращает поля чата или None, если это не группа/канал."""
     if f.kind == "invite":
         # Бот не умеет «заглядывать» в приватные инвайты — берём подпись из поста
@@ -21,6 +21,8 @@ async def resolve(bot: Bot, f: Found) -> dict | None:
             ch = await bot.get_chat("@" + f.key)
             break
         except TelegramRetryAfter as e:
+            if propagate_retry:
+                raise
             await asyncio.sleep(e.retry_after + 1)
         except (TelegramBadRequest, TelegramForbiddenError):
             return None
@@ -31,6 +33,9 @@ async def resolve(bot: Bot, f: Found) -> dict | None:
     members = 0
     try:
         members = await bot.get_chat_member_count(ch.id)
+    except TelegramRetryAfter:
+        if propagate_retry:
+            raise
     except Exception:
         pass
     return {"tg_id": ch.id, "username": ch.username or f.key, "title": ch.title or f.label,

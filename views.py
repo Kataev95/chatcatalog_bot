@@ -203,6 +203,7 @@ def admin_panel(st):
                     [btn("👤 Авторы заявок", "own:0"), btn("🔗 Ссылки", "links:0")],
                     [btn("✏️ Правки карточек", "oreview:0"), btn("👑 Владельцы и архив", "oregistry:0")],
                     [btn("📂 Категории", "categories"), btn("⚔️ Битвы", "battle:admin")],
+                    [btn("📡 Юзербот", "feed:show")],
                     [btn("📥 Массовый импорт", "imp", style="success")],
                     [btn("⬅️ Меню", "home")])
 

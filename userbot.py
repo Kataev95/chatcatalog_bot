@@ -1,0 +1,335 @@
+"""Read selected public channel feeds via an existing Telethon user session."""
+import asyncio
+import logging
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from aiogram.exceptions import TelegramRetryAfter
+from telethon import TelegramClient, errors, functions, types, utils
+
+import config
+import db
+from importer import post_fields, resolve
+from linkparser import Found, USERNAME, extract, parse_post
+
+INTERVAL = 300
+BATCH = 100
+MAX_SOURCES = 10
+log = logging.getLogger(__name__)
+
+
+class SetupError(Exception):
+    """Only locally defined, non-sensitive text is safe for the panel."""
+
+
+def owner(uid):
+    selected = os.getenv("USERBOT_OWNER_ID", "").strip()
+    if not selected:
+        return len(config.ADMINS) == 1 and uid in config.ADMINS
+    return uid in config.ADMINS and str(uid) == selected
+
+
+def make_client():
+    api_id = os.getenv("API_ID", "").strip()
+    api_hash = os.getenv("API_HASH", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+        raise SetupError("Проверь API_ID и API_HASH на хостинге.")
+    path = Path(os.getenv("USERBOT_SESSION") or "catalog_user.session")
+    if not path.is_absolute():
+        path = Path(config.DATA_DIR or ".") / path
+    if path.suffix != ".session" or not path.is_file():
+        raise SetupError("Файл .session не найден на хостинге. Проверь USERBOT_SESSION.")
+    # Inspect before opening for writing. Do not initialize a blank or Pyrogram file.
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            if "user_id" in cols and "server_address" not in cols:
+                raise SetupError("Похоже на Pyrogram. Создай отдельную сессию Telethon.")
+            if not {"dc_id", "server_address", "port", "auth_key"} <= cols:
+                raise SetupError("Нужен файл сессии Telethon.")
+            if not conn.execute("SELECT 1 FROM sessions WHERE length(auth_key)>0").fetchone():
+                raise SetupError("Пустая сессия. Авторизуй аккаунт локально.")
+        client = TelegramClient(str(path), int(api_id), api_hash, receive_updates=False,
+                                flood_sleep_threshold=0, request_retries=1, connection_retries=1)
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        raise SetupError("Не удалось открыть сессию. Проверь формат, права и другие процессы.") from None
+    client.session.save_entities = False
+    return client
+
+
+async def install(conn):
+    await conn.executescript("""
+        CREATE TABLE IF NOT EXISTS feed_settings (
+            id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 0, retry_at INTEGER DEFAULT 0);
+        INSERT OR IGNORE INTO feed_settings(id) VALUES(1);
+        CREATE TABLE IF NOT EXISTS feed_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+            peer INTEGER, backlog INTEGER NOT NULL, cursor INTEGER,
+            in_progress INTEGER, next_link INTEGER DEFAULT 0,
+            posts INTEGER DEFAULT 0, published INTEGER DEFAULT 0,
+            skipped INTEGER DEFAULT 0, checked INTEGER, issue TEXT);
+    """)
+
+
+async def add_source(value):
+    match = re.fullmatch(r"(?:(?:https?://)?t\.me/|@)?(" + USERNAME +
+                         r")/?(?:\s+(all|[0-9]{1,3}))?", value.strip(), re.I)
+    if not match:
+        return "Формат: /source @channel 100"
+    name, depth = match.groups()
+    name = name.lower()
+    depth = (depth or "100").lower()
+    if name in config.SOURCE_CHANNELS:
+        return "Этот канал уже указан в SOURCE_CHANNELS. Выбери один способ импорта."
+    if depth != "all" and int(depth) > BATCH:
+        return "Укажи от 0 до 100 или all."
+    async with db.transaction() as conn:
+        rows = await conn.execute_fetchall("SELECT name FROM feed_sources")
+        if name in {r["name"] for r in rows}:
+            return "Этот источник уже есть. Позиция чтения сохранена."
+        if len(rows) >= MAX_SOURCES:
+            return "Достигнут лимит источников. Удали ненужный."
+        await conn.execute("INSERT INTO feed_sources(name,backlog) VALUES(?,?)",
+                           (name, -1 if depth == "all" else int(depth)))
+    return f"Добавлен @{name}. Проверка канала при следующем запуске импорта."
+
+
+def links(message, source):
+    text = message.message or ""
+    entities = [dict(type="text_link", offset=e.offset, length=e.length, url=e.url)
+                for e in message.entities or [] if isinstance(e, types.MessageEntityTextUrl)]
+    for row in getattr(getattr(message, "reply_markup", None), "rows", []):
+        for button in row.buttons:
+            # New TL layers place URL fields on the inline button type.
+            url = getattr(getattr(button, "type", button), "url", None)
+            if url and re.match(r"^(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/", url, re.I):
+                text += "\n" + url
+    result = {}
+    for link in extract(text, entities):
+        if link.key == source:
+            continue
+        if link.kind == "invite":
+            token = link.key.rsplit("/", 1)[-1].lstrip("+")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{8,}", token) or token.isdecimal():
+                continue
+            link = Found("invite", "https://t.me/+" + token, link.label)
+        result[link.key] = link
+    return list(result.values()), post_fields(parse_post(text, entities)) if len(result) == 1 else {}
+
+
+async def private_group(client, token):
+    try:
+        preview = await client(functions.messages.CheckChatInviteRequest(token))
+    except (errors.InviteHashInvalidError, errors.InviteHashExpiredError, errors.InviteHashEmptyError):
+        return None
+    entity = getattr(preview, "chat", preview)
+    if (getattr(entity, "broadcast", False) or getattr(entity, "scam", False)
+            or getattr(entity, "fake", False)):
+        return None
+    if isinstance(entity, types.ChatInvite):
+        if (entity.channel and not entity.megagroup) or entity.subscription_pricing:
+            return None
+    elif not (isinstance(entity, types.Chat) or
+              (isinstance(entity, types.Channel) and entity.megagroup)):
+        return None
+    data = dict(kind="private_link", title=entity.title, members=entity.participants_count or 0)
+    if not isinstance(entity, types.ChatInvite):
+        data["tg_id"] = utils.get_peer_id(entity)
+    if getattr(entity, "about", None):
+        data["about"] = entity.about[:400]
+    return data
+
+
+async def candidate(bot, client, link, extra):
+    if link.kind == "public":
+        if await db.find_existing(username=link.key):
+            return None
+        await asyncio.sleep(0.5)
+        data = await resolve(bot, link, propagate_retry=True)
+        if not data or data["kind"] not in ("group", "supergroup"):
+            return None
+    else:
+        token = link.key.split("+", 1)[1]
+        if (await db.find_existing(invite=link.key) or
+                await db.find_existing(invite="https://t.me/joinchat/" + token)):
+            return None
+        await asyncio.sleep(1.2)
+        data = await private_group(client, token)
+        if not data:
+            return None
+        data.update(invite=link.key)
+    for key in ("age", "tags", "about"):
+        if key in extra and not data.get(key):
+            data[key] = extra[key][:400]
+    return data
+
+
+async def save_step(source, mid, index, total, card):
+    """Commit cards, counters and cursor together. A removed source cannot publish."""
+    async with db.transaction() as conn:
+        sid = source["id"]
+        rows = await conn.execute_fetchall(
+            "SELECT in_progress,next_link FROM feed_sources WHERE id=? AND cursor<?", (sid, mid))
+        if not rows or (rows[0]["in_progress"] == mid and rows[0]["next_link"] > index):
+            return False
+        added = 0
+        if card:
+            cur = await conn.execute("""
+                INSERT OR IGNORE INTO chats(tg_id,username,invite,title,kind,members,avatar_id,
+                        age,tags,about,status,added_by,source,created_at)
+                SELECT :tg_id,:username,:invite,:title,:kind,:members,:avatar_id,
+                        :age,:tags,:about,'approved',0,:source,:created_at
+                WHERE NOT EXISTS(SELECT 1 FROM chats WHERE tg_id=:tg_id)
+                """, dict.fromkeys(("tg_id", "username", "invite", "avatar_id", "age", "tags", "about"))
+                | card | {"source": "@" + source["name"], "created_at": int(time.time())})
+            added = cur.rowcount
+        done = index + 1 >= total
+        await conn.execute("""UPDATE feed_sources SET cursor=COALESCE(?,cursor),
+            in_progress=?,next_link=?,posts=posts+?,published=published+?,
+            skipped=skipped+?,issue=NULL WHERE id=?""",
+            (mid if done else None, None if done else mid, 0 if done else index + 1,
+             int(done), added, int(index < total) - added, sid))
+    return True
+
+
+async def scan(bot, client, source):
+    if source["name"] in config.SOURCE_CHANNELS:
+        raise SetupError("Уже есть в SOURCE_CHANNELS.")
+    channel = await client.get_entity("@" + source["name"])
+    if not isinstance(channel, types.Channel) or not channel.broadcast or not channel.username:
+        raise SetupError("Нужен публичный канал-подборка.")
+    if channel.noforwards:
+        raise SetupError("В канале запрещено копирование.")
+    if source["peer"] is not None and channel.id != source["peer"]:
+        raise SetupError("Владелец адреса сменился. Проверь канал и добавь его заново.")
+    cursor = source["cursor"]
+    if cursor is None:
+        depth = source["backlog"]
+        cursor = 0
+        if depth >= 0:
+            recent = await client.get_messages(channel, limit=max(1, depth))
+            if recent:
+                cursor = recent[-1].id - 1 if depth else recent[0].id
+        await db.run("UPDATE feed_sources SET peer=?,cursor=? WHERE id=?", channel.id, cursor, source["id"])
+    async for msg in client.iter_messages(channel, min_id=cursor, reverse=True, limit=BATCH):
+        found, extra = links(msg, source["name"])
+        # A long list can hit FloodWait midway. Resume from its first unfinished link.
+        start = source["next_link"] if source["in_progress"] == msg.id else 0
+        if start >= len(found):
+            if not await save_step(source, msg.id, start, len(found), None):
+                return
+        for index in range(start, len(found)):
+            card = await candidate(bot, client, found[index], extra)
+            if not await save_step(source, msg.id, index, len(found), card):
+                return
+    await db.run("UPDATE feed_sources SET checked=?, issue=NULL WHERE id=?", int(time.time()), source["id"])
+
+
+async def cycle(bot, client):
+    for source in await db.q("SELECT * FROM feed_sources ORDER BY id"):
+        try:
+            await scan(bot, client, source)
+        except (errors.FloodError, errors.UnauthorizedError, errors.AuthKeyError, TelegramRetryAfter):
+            raise
+        except Exception as exc:
+            issue = str(exc) if isinstance(exc, SetupError) else "Ошибка: " + type(exc).__name__
+            await db.run("UPDATE feed_sources SET issue=? WHERE id=?", issue, source["id"])
+
+
+class Reader:
+    def __init__(self):
+        self.task = None
+        self.wake = asyncio.Event()
+        self.lock = asyncio.Lock()
+        self.status = "Выключен"
+
+    async def switch(self, bot, enabled):
+        async with self.lock:
+            if enabled and self.task and not self.task.done():
+                self.wake.set()
+                return
+            await db.run("UPDATE feed_settings SET enabled=? WHERE id=1", int(enabled))
+            if enabled:
+                self.status = "Подключение…"
+                self.task = asyncio.create_task(self.run(bot))
+            else:
+                await self.close()
+                self.status = "Выключен"
+
+    async def close(self):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+
+    async def run(self, bot):
+        while True:
+            self.wake.clear()
+            settings = await db.one("SELECT * FROM feed_settings")
+            delay = settings["retry_at"] - int(time.time())
+            if delay > 0:
+                self.status = f"Пауза Telegram до {time.strftime('%d.%m %H:%M:%S', time.gmtime(settings['retry_at']))} UTC"
+                await asyncio.sleep(delay)
+            client = None
+            try:
+                client = make_client()
+                await client.connect()
+                account = await client.get_me()
+                if not account or account.bot:
+                    raise SetupError("Нужна действующая сессия пользователя Telethon.")
+                self.status = f"Читаю каналы · аккаунт …{str(account.id)[-4:]}"
+                await cycle(bot, client)
+                self.status = f"Включён · аккаунт …{str(account.id)[-4:]} · интервал 5 мин"
+            except (errors.FloodError, TelegramRetryAfter) as exc:
+                wait = getattr(exc, "seconds", None) or getattr(exc, "retry_after", None) or INTERVAL
+                await db.run("UPDATE feed_settings SET retry_at=?", int(time.time()) + wait + 2)
+                continue
+            except (SetupError, errors.UnauthorizedError, errors.AuthKeyError,
+                    errors.ApiIdInvalidError) as exc:
+                self.status = str(exc) if isinstance(exc, SetupError) else "Проверь API и авторизацию Telethon."
+                await db.run("UPDATE feed_settings SET enabled=0")
+                return
+            except Exception as exc:
+                self.status = f"Повтор через 5 мин · {type(exc).__name__}"
+                log.warning("Reader failure: %s", type(exc).__name__)
+            finally:
+                if client:
+                    try:
+                        await client.disconnect()
+                    except Exception as exc:
+                        log.warning("Reader disconnect: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(self.wake.wait(), INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+
+
+reader = Reader()
+
+
+async def panel():
+    from views import kb, btn, esc
+    sources = await db.q("SELECT * FROM feed_sources ORDER BY id")
+    enabled = (await db.one("SELECT enabled FROM feed_settings"))["enabled"]
+    body = (f"<h2>📡 Юзербот</h2><p>{esc(reader.status)}</p>"
+            "<p>Автопубликация открытых и закрытых групп после проверки в Telegram. Аккаунт в группы не вступает.</p>"
+            "<p>Источники — публичные каналы. Ключи и файл .session храни только на хостинге.</p>")
+    rows = []
+    if enabled:
+        rows.append([btn("⏸ Остановить", "feed:off"), btn("▶ Проверить сейчас", "feed:scan")])
+    else:
+        rows.append([btn("🔌 Подключить и запустить", "feed:on", style="success")])
+    rows.append([btn("➕ Добавить канал", "feed:add"), btn("🔄 Обновить", "feed:show")])
+    for s in sources:
+        detail = s["issue"] or ("Проверен " + time.strftime("%d.%m %H:%M UTC", time.gmtime(s["checked"]))
+                                if s["checked"] else "Ожидает проверки")
+        body += (f"<p><b>@{esc(s['name'])}</b> · {esc(detail)}<br/>"
+                 f"Постов {s['posts']} · опубликовано {s['published']} · "
+                 f"пропущено ссылок {s['skipped']}</p>")
+        rows.append([btn(f"Убрать @{s['name']}", f"feed:remove:{s['id']}")])
+    rows.append([btn("⬅️ Админка", "adm")])
+    return body, kb(*rows)
