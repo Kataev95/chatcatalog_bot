@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from telethon import TelegramClient, errors, functions, types, utils
 
 import config
+import linkcheck
 import db
 from importer import post_fields, resolve
 from linkparser import Found, USERNAME, extract, parse_post
@@ -282,6 +283,7 @@ class Reader:
                 if not account or account.bot:
                     raise SetupError("Нужна действующая сессия пользователя Telethon.")
                 self.status = f"Читаю каналы · аккаунт …{str(account.id)[-4:]}"
+                await linkcheck.check_batch(bot, client)
                 await cycle(bot, client)
                 self.status = f"Включён · аккаунт …{str(account.id)[-4:]} · интервал 5 мин"
             except (errors.FloodError, TelegramRetryAfter) as exc:
@@ -319,7 +321,9 @@ async def panel():
             "<p>Автопубликация открытых и закрытых групп после проверки в Telegram. Аккаунт в группы не вступает.</p>"
             "<p>Источники — публичные каналы. Ключи и файл .session храни только на хостинге.</p>")
     rows = []
+    body += await linkcheck.summary()
     if enabled:
+        rows.append([btn("🔎 Проверить ссылки каталога", "feed:audit")])
         rows.append([btn("⏸ Остановить", "feed:off"), btn("▶ Проверить сейчас", "feed:scan")])
     else:
         rows.append([btn("🔌 Подключить и запустить", "feed:on", style="success")])

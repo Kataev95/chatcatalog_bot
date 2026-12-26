@@ -77,7 +77,7 @@ async def run_import(bot: Bot, found: list[Found], added_by: int, status="approv
                                         invite=f.key if f.kind == "invite" else None)
         if exists:
             dup += 1
-            if extra and await enrich(exists, extra):
+            if exists["status"] != "relink" and extra and await enrich(exists, extra):
                 names.append("♻️ обновлён: " + (extra.get("title") or exists["title"] or f.key))
         else:
             data = await resolve(bot, f)

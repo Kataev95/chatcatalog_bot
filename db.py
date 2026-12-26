@@ -70,6 +70,8 @@ async def init():
     await battle.install(_db)
     import userbot
     await userbot.install(_db)
+    import linkcheck
+    await linkcheck.install(_db)
     await _db.commit()
 
 

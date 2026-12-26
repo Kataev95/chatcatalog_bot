@@ -24,6 +24,7 @@ import discovery as d
 import browse_ui as ui
 import shop
 import userbot
+import linkcheck
 import views
 from config import ADMINS, ALLOW_CHANNELS, BOT_TOKEN, PAGE_SIZE, PIN_PLANS, SOURCE_CHANNELS, is_admin
 from importer import post_fields, resolve, run_import
@@ -305,10 +306,51 @@ async def cb_feed(cq: CallbackQuery, state: FSMContext):
         await db.run("DELETE FROM feed_sources WHERE id=?", sid)
     elif action in ("on", "off"):
         await userbot.reader.switch(bot, action == "on")
+    elif action == "audit":
+        if not (await db.one("SELECT enabled FROM feed_settings"))["enabled"]:
+            return await cq.answer("Сначала подключи юзербота.", show_alert=True)
+        await db.run("""UPDATE link_state SET due=0 WHERE suspect=0 AND
+                     cid IN (SELECT id FROM chats WHERE status='approved')""")
+        userbot.reader.wake.set()
     elif action == "scan":
         userbot.reader.wake.set()
-    await cq.answer("Запрос принят" if action in ("scan", "on") else None)
+    await cq.answer("Запрос принят" if action in ("scan", "on", "audit") else None)
     await show(cq, await userbot.panel())
+
+
+class ReplaceLink(StatesGroup):
+    waiting = State()
+
+
+@r.callback_query(F.data.regexp(r"^relink:[0-9]{1,18}$"))
+async def replace_link(cq: CallbackQuery, state: FSMContext):
+    if not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Открой личный чат с ботом")
+    cid = int(cq.data.split(":")[1])
+    ch = await linkcheck.waiting(cid, cq.from_user.id)
+    if not ch:
+        return await cq.answer("Карточка недоступна или срок замены истёк.", show_alert=True)
+    if ch["proposed"]:
+        return await cq.answer("Ссылка уже проверяется.", show_alert=True)
+    await drop_draft(state)
+    await state.clear()
+    await state.set_state(ReplaceLink.waiting)
+    await state.set_data({"replace_id": cid})
+    await cq.answer()
+    await cq.message.answer(f"Пришли новую ссылку на «{esc(ch['title'] or 'Чат')}» одним сообщением. "
+                            "Подойдёт @имя, t.me/имя или t.me/+…\nОтмена /cancel")
+
+
+@r.message(ReplaceLink.waiting, ~F.text.startswith("/") | ~F.text)
+async def receive_link(m: Message, state: FSMContext):
+    cid = (await state.get_data())["replace_id"]
+    try:
+        await linkcheck.submit(cid, m.from_user.id, m.text or "")
+    except ValueError as exc:
+        return await m.answer(esc(exc) + " Отмена /cancel")
+    await state.clear()
+    userbot.reader.wake.set()
+    await m.answer("Ссылка принята на проверку. До результата карточка не удалится.")
 
 
 class OwnerInput(StatesGroup):
@@ -517,6 +559,8 @@ async def process_add(m: Message, state: FSMContext, f: Found, tg_id=None, post:
     if (existing and existing["status"] == "draft" and existing["added_by"] != m.from_user.id
             and (existing["created_at"] or 0) > time.time() - 86400):
         return await m.answer("Другой пользователь уже оформляет заявку на этот чат.")
+    if existing and existing["status"] == "relink":
+        return await m.answer("Карточка скрыта из-за нерабочей ссылки. Автор может заменить её в /mychats.")
     if existing and existing["status"] == "archived":
         return await m.answer("Карточка снята с публикации. Для возврата обратись к администратору каталога.")
     if existing and existing["status"] in ("draft", "rejected"):
@@ -1100,7 +1144,8 @@ async def links_panel(cq: CallbackQuery):
     if len(rows) > 8:
         nav.append(views.btn("→", f"links:{page+1}"))
     nav.append(views.btn("Админка", "adm"))
-    await show(cq, (body, views.kb(nav)))
+    body += await linkcheck.summary()
+    await show(cq, (body, views.kb([views.btn("📡 Проверка ссылок", "feed:show")], nav)))
     await cq.answer()
 
 
@@ -1113,6 +1158,13 @@ async def fix_link(m: Message, command: CommandObject):
         return await m.answer("/fixlink 15 новая_ссылка или /clearreports 15")
     cid = int(args[0])
     ch = await db.chat(cid)
+    if ch and ch["status"] == "relink" and command.command == "fixlink":
+        try:
+            await linkcheck.submit(cid, m.from_user.id, args[1] if len(args) == 2 else "")
+        except ValueError as exc:
+            return await m.answer(esc(exc))
+        userbot.reader.wake.set()
+        return await m.answer("Передал ссылку на проверку.")
     if not ch or ch["status"] != "approved":
         return await m.answer("Чат недоступен.")
     if command.command == "fixlink":
@@ -1128,8 +1180,11 @@ async def fix_link(m: Message, command: CommandObject):
         other = await db.find_existing(username=data.get("username"), invite=data.get("invite"))
         if other and other["id"] != cid:
             return await m.answer("Ссылка уже занята.")
-        await db.update_chat(cid, username=data.get("username"), invite=data.get("invite"),
-                             tg_id=data.get("tg_id"))
+        _, changed = await db.run("""UPDATE chats SET username=?,invite=?,tg_id=?
+            WHERE id=? AND status='approved' AND username IS ? AND invite IS ?""",
+            data.get("username"), data.get("invite"), data.get("tg_id"), cid, ch["username"], ch["invite"])
+        if not changed:
+            return await m.answer("Карточка изменилась. Повтори команду.")
     await db.run("DELETE FROM reports WHERE chat_id=?", cid)
     await m.answer("Ссылка обновлена, жалобы закрыты." if command.command == "fixlink" else "Жалобы закрыты.")
 
@@ -1630,13 +1685,15 @@ async def main():
     logging.info("Bot started. Admins: %s", ADMINS)
     if any(userbot.owner(uid) for uid in ADMINS) and (await db.one("SELECT enabled FROM feed_settings"))["enabled"]:
         await userbot.reader.switch(bot, True)
+    link_task = asyncio.create_task(linkcheck.worker(bot))
     battle_task = asyncio.create_task(battle.worker(bot))
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        link_task.cancel()
         battle_task.cancel()
         await userbot.reader.close()
-        await asyncio.gather(battle_task, return_exceptions=True)
+        await asyncio.gather(battle_task, link_task, return_exceptions=True)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import time
 import sqlite3
 
 import db
+import linkcheck
 from config import is_admin
 from linkparser import LINK_RE, extract
 from views import btn, kb, esc, link, profile
@@ -11,7 +12,7 @@ FIELDS = {"title": "Название", "about": "Описание",
           "invite": "Приглашение", "cover_id": "Обложка", "age": "Возраст",
           "topic": "Категория", "archive": "Снятие с публикации"}
 STATUS = {"pending": "⏳ На модерации", "approved": "🟢 Опубликован", "rejected": "❌ Отклонён",
-          "archived": "📦 Снят с публикации"}
+          "relink": "🔗 Нужна ссылка", "archived": "📦 Снят с публикации"}
 PAGE = 8
 
 
@@ -179,6 +180,16 @@ async def dashboard(ch, uid):
     cid = ch["id"]
     body = f"<h2>👑 {esc(ch['title'] or 'Чат')}</h2><p>{STATUS.get(ch['status'], 'Заявка')} · #{cid}</p>"
     rows = []
+    if ch["status"] == "relink" and ch["added_by"] == uid:
+        pending = await db.one("SELECT deadline,proposed FROM link_state WHERE cid=?", cid)
+        if pending and pending["proposed"]:
+            body += "<p>Новая ссылка проверяется. До результата карточка сохранится.</p>"
+        elif pending and (not pending["deadline"] or pending["deadline"] > time.time()):
+            until = linkcheck.deadline_text(pending["deadline"]) if pending["deadline"] else None
+            body += "<p>Старая ссылка не работает. Пришли новую" + (f" до {until}" if until else "") + ".</p>"
+            rows.append([linkcheck.repair_button(cid)])
+        else:
+            body += "<p>Срок замены истёк.</p>"
     if ch["status"] == "approved" and ch["added_by"] == uid:
         body += f"<p>{esc(ch['topic_name'])} · {esc(ch['age'] or 'Без возраста')}</p>"
         if (ch["pinned_until"] or 0) > time.time():
@@ -256,7 +267,7 @@ def editor(ch):
 async def registry(page):
     rows = await db.q("""SELECT c.id,c.title,c.added_by,c.status,u.name,u.username
                        FROM chats c LEFT JOIN users u ON u.id=c.added_by
-                       WHERE c.status IN ('approved','archived')
+                       WHERE c.status IN ('approved','archived','relink')
                        ORDER BY c.id DESC LIMIT ? OFFSET ?""", PAGE+1, PAGE*page)
     body = "<h3>👑 Владельцы карточек и архив</h3>"
     buttons = []
@@ -272,7 +283,9 @@ async def registry(page):
         else:
             body += "<br>Автор не указан"
         body += "</p>"
-        if item["status"] == "archived":
+        if item["status"] == "relink":
+            row.append(btn(f"Заменить ссылку #{cid}", f"relink:{cid}"))
+        elif item["status"] == "archived":
             row.append(btn(f"Вернуть #{cid}", f"orestore:{cid}"))
         else:
             row.append(btn(f"Карточка #{cid}", f"card:{cid}"))
