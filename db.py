@@ -75,6 +75,13 @@ async def init():
     await _db.commit()
 
 
+async def close():
+    global _db
+    if _db is not None:
+        await _db.close()
+        _db = None
+
+
 _lock = asyncio.Lock()
 
 

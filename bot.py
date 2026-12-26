@@ -17,7 +17,8 @@ from aiogram.types import (LabeledPrice, PreCheckoutQuery, BotCommand, MenuButto
 
 import db
 import battle
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
+                               TelegramRetryAfter, TelegramServerError)
 from aiogram.types import InlineKeyboardMarkup
 import cabinet as cab
 import discovery as d
@@ -32,6 +33,9 @@ from linkparser import Found, Post, extract, parse_post
 from tgrich import Rich, esc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+# HTTP client INFO logs include full Bot API URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 rich = Rich(BOT_TOKEN)
@@ -1664,12 +1668,37 @@ async def inline(iq: InlineQuery):
 
 
 # ============================ run ============================
-async def main():
-    await db.init()
+async def startup_request(name, call, *, optional=False, **kwargs):
+    """Retry only idempotent setup requests, never handlers, payments or broadcasts."""
+    delay = 2
+    while True:
+        try:
+            return await call(**kwargs)
+        except TelegramRetryAfter as exc:
+            pause = max(1, exc.retry_after + 1)
+            reason = "лимит Telegram"
+        except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as exc:
+            pause = delay
+            delay = min(delay * 2, 60)
+            reason = type(exc).__name__
+        except TelegramAPIError as exc:
+            if not optional:
+                raise
+            logging.warning("Не удалось настроить %s (%s). Каталог продолжает работу.", name, type(exc).__name__)
+            return
+        logging.warning("Telegram API: %s (%s). Повтор через %s с.", name, reason, pause)
+        await asyncio.sleep(pause)
+
+
+async def run_catalog():
     dp.include_router(pay)
     dp.include_router(r)
     dp.include_router(ch_router)
-    await bot.set_my_commands([
+    # aiogram uses the cached bot.me() when starting its polling loop.
+    await startup_request("getMe", bot.me)
+    await startup_request("deleteWebhook", bot.delete_webhook, drop_pending_updates=False)
+    logging.info("Telegram API подключён. Запускаю приём сообщений.")
+    commands = [
         BotCommand(command="start", description="Главное меню"),
         BotCommand(command="mychats", description="Мои чаты и статистика"),
         BotCommand(command="battle", description="Ежедневная битва чатов"),
@@ -1678,22 +1707,33 @@ async def main():
         BotCommand(command="notify", description="Вкл/выкл уведомления о новых чатах"),
         BotCommand(command="orders", description="Мои заказы и анкеты"),
         BotCommand(command="paysupport", description="Помощь с оплатой"),
-    ])
-    # Сохраняем накопленные уведомления об оплате.
-    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    await bot.delete_webhook(drop_pending_updates=False)
-    logging.info("Bot started. Admins: %s", ADMINS)
+    ]
     if any(userbot.owner(uid) for uid in ADMINS) and (await db.one("SELECT enabled FROM feed_settings"))["enabled"]:
         await userbot.reader.switch(bot, True)
-    link_task = asyncio.create_task(linkcheck.worker(bot))
-    battle_task = asyncio.create_task(battle.worker(bot))
+    # Cosmetic changes run independently of receiving updates.
+    tasks = [
+        asyncio.create_task(startup_request("setMyCommands", bot.set_my_commands,
+                                            optional=True, commands=commands)),
+        asyncio.create_task(startup_request("setChatMenuButton", bot.set_chat_menu_button,
+                                            optional=True, menu_button=MenuButtonCommands())),
+        asyncio.create_task(linkcheck.worker(bot)),
+        asyncio.create_task(battle.worker(bot)),
+    ]
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), close_bot_session=False)
     finally:
-        link_task.cancel()
-        battle_task.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await userbot.reader.close()
-        await asyncio.gather(battle_task, link_task, return_exceptions=True)
+
+
+async def main():
+    try:
+        await db.init()
+        await run_catalog()
+    finally:
+        await asyncio.gather(bot.session.close(), rich.http.aclose(), db.close())
 
 
 if __name__ == "__main__":
