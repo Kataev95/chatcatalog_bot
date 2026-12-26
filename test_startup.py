@@ -4,6 +4,7 @@ import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import httpx
 from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
                                 TelegramServerError, TelegramUnauthorizedError)
 from aiogram.methods import GetMe, SetMyCommands
@@ -13,6 +14,21 @@ import bot
 
 
 class Startup(unittest.IsolatedAsyncioTestCase):
+    async def test_rich_retries_only_connection_setup_once(self):
+        ok = httpx.Response(200, json={"ok": True, "result": 123})
+        for failure, files in ((httpx.ConnectError, None), (httpx.ConnectTimeout, {"img": b"data"})):
+            with (patch.object(bot.rich.http, "post", side_effect=[failure("reset"), ok]) as post,
+                  patch("tgrich.asyncio.sleep", new_callable=AsyncMock) as sleep):
+                self.assertEqual(await bot.rich.call("sendRichMessage", files=files, chat_id=3), 123)
+                self.assertEqual(post.await_count, 2)
+                self.assertEqual(post.await_args_list[0], post.await_args_list[1])
+                sleep.assert_awaited_once_with(1)
+        for failure, attempts in ((httpx.ConnectError, 2), (httpx.ReadTimeout, 1), (httpx.WriteError, 1)):
+            with (patch.object(bot.rich.http, "post", side_effect=failure("offline")) as post,
+                  patch("tgrich.asyncio.sleep", new_callable=AsyncMock), self.assertRaises(failure)):
+                await bot.rich.call("sendMessage", chat_id=3)
+            self.assertEqual(post.await_count, attempts)
+
     async def test_transient_errors_backoff_and_retry_after(self):
         request = AsyncMock(side_effect=[
             TelegramNetworkError(GetMe(), "Connection reset by peer"),

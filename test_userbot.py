@@ -1,5 +1,6 @@
 """Offline userbot tests. Use only a temporary database and synthetic Telegram responses."""
 import asyncio
+import base64
 import os
 import sqlite3
 import tempfile
@@ -341,6 +342,35 @@ class Feed(unittest.IsolatedAsyncioTestCase):
                       self.assertRaisesRegex(ub.SetupError, "SESSION_STRING") as caught):
                     ub.make_client()
                 self.assertNotIn(bad, str(caught.exception))
+
+    async def test_base64_upload_preserves_login_and_file(self):
+        path = self.root / "catalog_new.session"
+        with patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=str(path)):
+            for address in ("192.0.2.1", "2001:db8::1"):
+                original = self.synthetic_session(address).save()
+                encoded = base64.b64encode(original.encode())
+                if address == "192.0.2.1":
+                    self.assertEqual((len(original), len(encoded)), (353, 472))
+                for content in (encoded, base64.encodebytes(original.encode())):
+                    path.write_bytes(content)
+                    client = ub.make_client()
+                    try:
+                        self.assertEqual(client.session.save(), original)
+                        self.assertEqual(path.read_bytes(), content)
+                    finally:
+                        await client.disconnect()
+
+    async def test_base64_upload_rejects_junk_and_nested_files(self):
+        path = self.root / "catalog_new.session"
+        encoded = base64.b64encode(self.synthetic_session().save().encode())
+        for contents in (encoded[:-3], encoded+b"!", base64.b64encode(encoded),
+                         base64.b64encode(b"1secret"), base64.b64encode(b"SQLite format 3\x00"+bytes(5000))):
+            path.write_bytes(contents)
+            with self.assertRaises(ub.SetupError) as caught:
+                ub._read_session(path)
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertNotIn(encoded[:12].decode(), str(caught.exception))
+        self.assertIn("catalog_new.session", str(caught.exception))
 
     async def test_diagnostics_do_not_include_file_contents(self):
         path = self.root / "private_example.session"

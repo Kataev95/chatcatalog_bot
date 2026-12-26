@@ -1,5 +1,7 @@
 """Read selected public channel feeds via an existing Telethon user session."""
 import asyncio
+import base64
+import binascii
 import logging
 import os
 import re
@@ -52,18 +54,29 @@ def _string_session(value):
 def _read_session(path):
     """Use a read-only snapshot of an existing login. Never upgrade the uploaded file."""
     with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
         prefix = stream.read(1025)
     if not prefix:
         raise SetupError("Файл .session пуст. Загрузите файл после завершения работы Telethon на ПК.")
     if not prefix.startswith(b"SQLite format 3\x00"):
         if prefix.startswith((b"PK\x03\x04", b"Rar!", b"7z\xbc\xaf", b"\x1f\x8b")):
             raise SetupError("Вместо .session загружен архив. Распакуй его на ПК и загрузи файл Telethon.")
+        raw = prefix.removeprefix(b"\xef\xbb\xbf").strip()
+        if raw.startswith(b"U1FMaXRlIGZvcm1hdCAzA"):
+            raise SetupError("Файл похож на SQLite в Base64. Проверь USERBOT_SESSION. "
+                             "Для новой сессии укажи /app/data/catalog_new.session.")
         if len(prefix) <= 1024:
-            raw = prefix.removeprefix(b"\xef\xbb\xbf").strip()
+            # Some upload tools wrap the entire text file in Base64. Accept
+            # just one layer, still requiring an exact Telethon round trip.
+            if not raw.startswith(b"1"):
+                try:
+                    raw = base64.b64decode(b"".join(raw.splitlines()), validate=True)
+                except binascii.Error:
+                    raw = b""
             if raw.startswith(b"1") and raw.isascii():
                 return _string_session(raw.decode("ascii"))
-        raise SetupError("Неизвестный формат .session. Нужен файл SQLite или StringSession Telethon. "
-                         "Создай новую сессию на ПК через create_session.py.")
+        raise SetupError(f"Неизвестный формат .session ({size} байт). Проверь USERBOT_SESSION. "
+                         "Нужен файл SQLite или StringSession Telethon.")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}

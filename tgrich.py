@@ -4,6 +4,7 @@
 и через resolver получает файл: готовый file_id (переиспользуем) или байты (загружаем multipart).
 После первой загрузки file_id из ответа сохраняется через on_uploaded — дальше фото не грузится заново.
 Если API не принял rich-сообщение, бот автоматически шлёт обычный HTML (без картинок)."""
+import asyncio
 import html
 import json
 import logging
@@ -74,9 +75,16 @@ class Rich:
         params = {k: v for k, v in params.items() if v is not None}
         if files:  # multipart: все не-файловые поля — строки/JSON
             data = {k: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for k, v in params.items()}
-            r = await self.http.post(self.base + method, data=data, files=files)
+            kwargs = {"data": data, "files": files}
         else:
-            r = await self.http.post(self.base + method, json=params)
+            kwargs = {"json": params}
+        try:
+            r = await self.http.post(self.base + method, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # Retry only during connection setup. After a read/write failure
+            # Telegram may already have delivered the outgoing message.
+            await asyncio.sleep(1)
+            r = await self.http.post(self.base + method, **kwargs)
         d = r.json()
         if not d.get("ok"):
             raise TgError(d.get("description", "error"))
