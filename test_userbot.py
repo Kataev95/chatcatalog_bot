@@ -257,3 +257,71 @@ class Feed(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await self.source())
             await click("feed:confirm:1")
             self.assertIsNone(await self.source())
+
+    async def test_read_only_session_old_and_new(self):
+        for version in (7, 8):
+            path = self.root / f"demo {version}.session"
+            dbfile = sqlite3.connect(path)
+            dbfile.executescript("""
+                CREATE TABLE version(version INTEGER PRIMARY KEY);
+                CREATE TABLE sessions(dc_id INTEGER PRIMARY KEY, server_address TEXT,
+                    port INTEGER, auth_key BLOB, takeout_id INTEGER);
+                INSERT INTO sessions VALUES(2, '192.0.2.1', 443, zeroblob(256), NULL);
+            """)
+            if version == 8:
+                dbfile.execute("ALTER TABLE sessions ADD COLUMN tmp_auth_key BLOB")
+            dbfile.execute("INSERT INTO version VALUES(?)", (version,))
+            dbfile.commit()
+            dbfile.close()
+            original = path.read_bytes()
+            path.chmod(0o400)
+            with (patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=path.name),
+                  patch.object(ub.config, "DATA_DIR", str(self.root))):
+                client = ub.make_client()
+                try:
+                    self.assertIsInstance(client.session, ub.MemorySession)
+                    self.assertEqual(client.session.dc_id, 2)
+                    self.assertEqual(client.session.server_address, "192.0.2.1")
+                    self.assertIsNotNone(client.session.auth_key)
+                finally:
+                    await client.disconnect()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(list(self.root.glob(path.name + "-*")))
+
+    async def test_diagnostics_do_not_include_file_contents(self):
+        path = self.root / "private_example.session"
+        with patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=str(path)):
+            for contents, hint in ((b"", "пуст"), (b"secret-test-value", "SQLite"),
+                                   (b"SQLite format 3\x00" + b"bad"*80, "SQLite")):
+                path.write_bytes(contents)
+                with self.assertRaisesRegex(ub.SetupError, hint) as caught:
+                    ub.make_client()
+                self.assertNotIn("secret-test-value", str(caught.exception))
+                self.assertNotIn(path.name, str(caught.exception))
+            with patch.object(ub, "_read_session", side_effect=PermissionError("secret-test-value")):
+                with self.assertRaisesRegex(ub.SetupError, "права чтения") as caught:
+                    ub.make_client()
+                self.assertNotIn("secret-test-value", str(caught.exception))
+
+    async def test_busy_session_is_reported_separately(self):
+        path = self.root / "busy.session"
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("CREATE TABLE sessions(dc_id INTEGER)")
+            conn.execute("BEGIN EXCLUSIVE")
+            with patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=str(path)):
+                with self.assertRaisesRegex(ub.SetupError, "занят"):
+                    ub.make_client()
+        finally:
+            conn.close()
+
+    async def test_revoked_session_stops_before_checks(self):
+        self.client.get_me.return_value = None
+        reader = ub.Reader()
+        with patch.object(ub, "make_client", return_value=self.client):
+            await reader.switch(self.bot, True)
+            await asyncio.wait_for(reader.task, 2)
+        self.assertIn("авторизаци", reader.status)
+        self.assertFalse((await db.one("SELECT enabled FROM feed_settings"))["enabled"])
+        self.client.get_entity.assert_not_awaited()
+        self.client.disconnect.assert_awaited_once()

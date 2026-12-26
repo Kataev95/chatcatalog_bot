@@ -10,6 +10,8 @@ from pathlib import Path
 
 from aiogram.exceptions import TelegramRetryAfter
 from telethon import TelegramClient, errors, functions, types, utils
+from telethon.crypto import AuthKey
+from telethon.sessions import MemorySession
 
 import config
 import linkcheck
@@ -34,32 +36,75 @@ def owner(uid):
     return uid in config.ADMINS and str(uid) == selected
 
 
+def _read_session(path):
+    """Use a read-only snapshot of an existing login. Never upgrade the uploaded file."""
+    with path.open("rb") as stream:
+        header = stream.read(16)
+    if not header:
+        raise SetupError("Файл .session пуст. Загрузите файл после завершения работы Telethon на ПК.")
+    if header != b"SQLite format 3\x00":
+        raise SetupError("Файл .session не распознан как SQLite. Нужен исходный файл Telethon без архива.")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "user_id" in cols and "server_address" not in cols:
+            raise SetupError("Похоже на Pyrogram. Создай отдельную сессию Telethon.")
+        if not {"dc_id", "server_address", "port", "auth_key"} <= cols:
+            raise SetupError("В базе нет таблицы сессий Telethon нужного формата. Проверь выбранный файл.")
+        # Select by name; optional columns vary between Telethon versions.
+        rows = conn.execute("SELECT dc_id,server_address,port,auth_key FROM sessions LIMIT 2").fetchall()
+    if not rows or not rows[0][3]:
+        raise SetupError("Сессия без авторизации. Заверши вход в Telethon на ПК и загрузи файл заново.")
+    if len(rows) != 1:
+        raise SetupError("В файле несколько сессий. Нужен отдельный файл одного аккаунта Telethon.")
+    dc, server, port, key = rows[0]
+    if not isinstance(key, bytes) or len(key) != 256:
+        raise SetupError("Неполные данные авторизации Telethon. Проверь исходный файл на ПК.")
+    if not (isinstance(dc, int) and dc > 0 and isinstance(server, str) and server.strip()
+            and isinstance(port, int) and 0 < port <= 65535):
+        raise SetupError("Повреждены параметры подключения в .session. Проверь исходный файл на ПК.")
+    session = MemorySession()
+    session.set_dc(dc, server, port)
+    session.auth_key = AuthKey(data=key)
+    return session
+
+
+def _storage_error(exc):
+    # Display only known error categories. Never log the exception text or file contents.
+    code = getattr(exc, "sqlite_errorcode", 0) & 255
+    if code in (sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY):
+        return "Файл сессии занят. Останови второй процесс с этой сессией и повтори запуск."
+    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return "Повреждён файл SQLite. Закрой Telethon на ПК и заново загрузи исходную сессию."
+    if code in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM):
+        return "SQLite не может открыть базу. Проверь доступ к файлу и загрузи сессию после закрытия Telethon на ПК."
+    return "Ошибка чтения сессии: " + (getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
+
+
 def make_client():
     api_id = os.getenv("API_ID", "").strip()
     api_hash = os.getenv("API_HASH", "").strip()
     if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
         raise SetupError("Проверь API_ID и API_HASH на хостинге.")
-    path = Path(os.getenv("USERBOT_SESSION") or "catalog_user.session")
+    path = Path(os.getenv("USERBOT_SESSION", "").strip() or "catalog_user.session")
     if not path.is_absolute():
         path = Path(config.DATA_DIR or ".") / path
-    if path.suffix != ".session" or not path.is_file():
-        raise SetupError("Файл .session не найден на хостинге. Проверь USERBOT_SESSION.")
-    # Inspect before opening for writing. Do not initialize a blank or Pyrogram file.
+    if path.suffix.lower() != ".session":
+        raise SetupError("USERBOT_SESSION должен указывать на файл с расширением .session.")
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-            if "user_id" in cols and "server_address" not in cols:
-                raise SetupError("Похоже на Pyrogram. Создай отдельную сессию Telethon.")
-            if not {"dc_id", "server_address", "port", "auth_key"} <= cols:
-                raise SetupError("Нужен файл сессии Telethon.")
-            if not conn.execute("SELECT 1 FROM sessions WHERE length(auth_key)>0").fetchone():
-                raise SetupError("Пустая сессия. Авторизуй аккаунт локально.")
-        client = TelegramClient(str(path), int(api_id), api_hash, receive_updates=False,
-                                flood_sleep_threshold=0, request_retries=1, connection_retries=1)
-    except (sqlite3.Error, OSError, ValueError, TypeError):
-        raise SetupError("Не удалось открыть сессию. Проверь формат, права и другие процессы.") from None
-    client.session.save_entities = False
-    return client
+        session = _read_session(path)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        raise SetupError("Файл .session не найден на хостинге. Проверь USERBOT_SESSION.") from None
+    except PermissionError:
+        raise SetupError("Нет права чтения файла .session. Проверь доступ для процесса бота на хостинге.") from None
+    except (sqlite3.Error, OSError) as exc:
+        raise SetupError(_storage_error(exc)) from None
+    try:
+        return TelegramClient(session, int(api_id), api_hash, receive_updates=False,
+                              use_ipv6=":" in session.server_address, flood_sleep_threshold=0,
+                              request_retries=1, connection_retries=1)
+    except (ValueError, TypeError) as exc:
+        raise SetupError("Не удалось создать клиент Telethon: " + type(exc).__name__) from None
 
 
 async def install(conn):
@@ -280,8 +325,10 @@ class Reader:
                 client = make_client()
                 await client.connect()
                 account = await client.get_me()
-                if not account or account.bot:
-                    raise SetupError("Нужна действующая сессия пользователя Telethon.")
+                if not account:
+                    raise SetupError("Telegram не подтвердил авторизацию. Войди в Telethon на ПК и загрузи новую сессию.")
+                if account.bot:
+                    raise SetupError("Это сессия бота. Нужна сессия пользовательского аккаунта Telethon.")
                 self.status = f"Читаю каналы · аккаунт …{str(account.id)[-4:]}"
                 await linkcheck.check_batch(bot, client)
                 await cycle(bot, client)
@@ -292,7 +339,15 @@ class Reader:
                 continue
             except (SetupError, errors.UnauthorizedError, errors.AuthKeyError,
                     errors.ApiIdInvalidError) as exc:
-                self.status = str(exc) if isinstance(exc, SetupError) else "Проверь API и авторизацию Telethon."
+                if isinstance(exc, SetupError):
+                    self.status = str(exc)
+                elif isinstance(exc, errors.ApiIdInvalidError):
+                    self.status = "Telegram отклонил API_ID или API_HASH. Проверь пару значений на хостинге."
+                elif isinstance(exc, errors.AuthKeyDuplicatedError):
+                    self.status = "Telegram отклонил дублированную сессию. Создай отдельную сессию для хостинга."
+                else:
+                    self.status = "Telegram отклонил сессию. Проверь авторизацию на ПК."
+                log.warning("Userbot stopped: %s", self.status)
                 await db.run("UPDATE feed_settings SET enabled=0")
                 return
             except Exception as exc:
