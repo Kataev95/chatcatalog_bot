@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sqlite3
+import struct
 import time
 from contextlib import closing
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 from aiogram.exceptions import TelegramRetryAfter
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.crypto import AuthKey
-from telethon.sessions import MemorySession
+from telethon.sessions import MemorySession, StringSession
 
 import config
 import linkcheck
@@ -36,14 +37,33 @@ def owner(uid):
     return uid in config.ADMINS and str(uid) == selected
 
 
+def _string_session(value):
+    """Only accept a complete, canonical Telethon login. Never echo the input."""
+    try:
+        session = StringSession(value)
+        if (session.auth_key and session.dc_id and session.port
+                and session.save() == value):
+            return session
+    except (ValueError, struct.error):
+        pass
+    raise SetupError("Некорректная StringSession Telethon. Нужна полная строка без кавычек и переносов.")
+
+
 def _read_session(path):
     """Use a read-only snapshot of an existing login. Never upgrade the uploaded file."""
     with path.open("rb") as stream:
-        header = stream.read(16)
-    if not header:
+        prefix = stream.read(1025)
+    if not prefix:
         raise SetupError("Файл .session пуст. Загрузите файл после завершения работы Telethon на ПК.")
-    if header != b"SQLite format 3\x00":
-        raise SetupError("Файл .session не распознан как SQLite. Нужен исходный файл Telethon без архива.")
+    if not prefix.startswith(b"SQLite format 3\x00"):
+        if prefix.startswith((b"PK\x03\x04", b"Rar!", b"7z\xbc\xaf", b"\x1f\x8b")):
+            raise SetupError("Вместо .session загружен архив. Распакуй его на ПК и загрузи файл Telethon.")
+        if len(prefix) <= 1024:
+            raw = prefix.removeprefix(b"\xef\xbb\xbf").strip()
+            if raw.startswith(b"1") and raw.isascii():
+                return _string_session(raw.decode("ascii"))
+        raise SetupError("Неизвестный формат .session. Нужен файл SQLite или StringSession Telethon. "
+                         "Создай новую сессию на ПК через create_session.py.")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
@@ -81,24 +101,34 @@ def _storage_error(exc):
     return "Ошибка чтения сессии: " + (getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
 
 
-def make_client():
-    api_id = os.getenv("API_ID", "").strip()
-    api_hash = os.getenv("API_HASH", "").strip()
-    if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
-        raise SetupError("Проверь API_ID и API_HASH на хостинге.")
+def _configured_session():
+    value = os.getenv("SESSION_STRING", "").strip()
+    if value:
+        try:
+            return _string_session(value)
+        except SetupError:
+            raise SetupError("Проверь SESSION_STRING. Чтобы использовать файл, очисти эту переменную.") from None
     path = Path(os.getenv("USERBOT_SESSION", "").strip() or "catalog_user.session")
     if not path.is_absolute():
         path = Path(config.DATA_DIR or ".") / path
     if path.suffix.lower() != ".session":
         raise SetupError("USERBOT_SESSION должен указывать на файл с расширением .session.")
     try:
-        session = _read_session(path)
+        return _read_session(path)
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         raise SetupError("Файл .session не найден на хостинге. Проверь USERBOT_SESSION.") from None
     except PermissionError:
         raise SetupError("Нет права чтения файла .session. Проверь доступ для процесса бота на хостинге.") from None
     except (sqlite3.Error, OSError) as exc:
         raise SetupError(_storage_error(exc)) from None
+
+
+def make_client():
+    api_id = os.getenv("API_ID", "").strip()
+    api_hash = os.getenv("API_HASH", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+        raise SetupError("Проверь API_ID и API_HASH на хостинге.")
+    session = _configured_session()
     try:
         return TelegramClient(session, int(api_id), api_hash, receive_updates=False,
                               use_ipv6=":" in session.server_address, flood_sleep_threshold=0,
@@ -374,7 +404,7 @@ async def panel():
     enabled = (await db.one("SELECT enabled FROM feed_settings"))["enabled"]
     body = (f"<h2>📡 Юзербот</h2><p>{esc(reader.status)}</p>"
             "<p>Автопубликация открытых и закрытых групп после проверки в Telegram. Аккаунт в группы не вступает.</p>"
-            "<p>Источники — публичные каналы. Ключи и файл .session храни только на хостинге.</p>")
+            "<p>Источники — публичные каналы. Не отправляй ключи и сессию в чат.</p>")
     rows = []
     body += await linkcheck.summary()
     if enabled:

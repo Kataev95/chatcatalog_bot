@@ -13,6 +13,7 @@ from telethon import errors, functions, types
 
 os.environ["BOT_TOKEN"] = "123456:testing"
 import bot
+import create_session
 import db
 import userbot as ub
 
@@ -37,7 +38,7 @@ class Feed(unittest.IsolatedAsyncioTestCase):
         for obj in (patch.object(db, "DB_PATH", tmp.name + "/test.db"),
                     patch.object(ub.config, "SOURCE_CHANNELS", {"legacy"}),
                     patch.object(ub.config, "ADMINS", {11}),
-                    patch.dict(os.environ, USERBOT_OWNER_ID="", API_ID="", API_HASH="")):
+                    patch.dict(os.environ, USERBOT_OWNER_ID="", API_ID="", API_HASH="", SESSION_STRING="")):
             obj.start()
             self.addCleanup(obj.stop)
         db._lock = asyncio.Lock()
@@ -288,10 +289,66 @@ class Feed(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertFalse(list(self.root.glob(path.name + "-*")))
 
+    def synthetic_session(self, address="192.0.2.1"):
+        session = ub.StringSession()
+        session.set_dc(2, address, 443)
+        session.auth_key = ub.AuthKey(data=b"x"*256)
+        return session
+
+    async def test_pc_login_writes_only_new_file_and_no_secrets_to_output(self):
+        path = self.root / "catalog_new.session"
+        self.client.session = self.synthetic_session()
+        self.client.get_me.return_value = NS(bot=False, id=12345678)
+        with (patch.object(create_session, "TelegramClient", return_value=self.client),
+              patch("builtins.input", side_effect=["12345", "+1234567890"]),
+              patch.object(create_session, "getpass", return_value="b"*32),
+              patch("builtins.print") as output):
+            await create_session.create(path)
+            self.client.disconnect.assert_awaited_once()
+            self.assertEqual(ub._read_session(path).save(), self.client.session.save())
+            self.assertNotIn(self.client.session.save(), str(output.call_args_list))
+            self.assertNotIn("b"*32, str(output.call_args_list))
+            with self.assertRaises(SystemExit):
+                await create_session.create(path)
+            self.client.start.assert_awaited_once()
+
+    async def test_pc_login_failure_leaves_no_file(self):
+        path = self.root / "catalog_new.session"
+        self.client.start.side_effect = TimeoutError()
+        with (patch.object(create_session, "TelegramClient", return_value=self.client),
+              patch("builtins.input", side_effect=["12345", "+1234567890"]),
+              patch.object(create_session, "getpass", return_value="b"*32),
+              self.assertRaises(TimeoutError)):
+            await create_session.create(path)
+        self.client.disconnect.assert_awaited_once()
+        self.assertFalse(path.exists())
+
+    async def test_string_session_files_and_host_setting(self):
+        path = self.root / "new.session"
+        with patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=str(path)):
+            for address in ("192.0.2.1", "2001:db8::1"):
+                value = self.synthetic_session(address).save()
+                path.write_bytes(b"\xef\xbb\xbf" + value.encode() + b"\r\n")
+                client = ub.make_client()
+                self.assertEqual(client.session.save(), value)
+                await client.disconnect()
+                with patch.dict(os.environ, SESSION_STRING=value, USERBOT_SESSION="absent.session"):
+                    client = ub.make_client()
+                    self.assertEqual(client.session.server_address, address)
+                    await client.disconnect()
+            for bad in ("1secret", value[:-4], value+"!", "1" + "A"*352):
+                with (patch.dict(os.environ, SESSION_STRING=bad),
+                      self.assertRaisesRegex(ub.SetupError, "SESSION_STRING") as caught):
+                    ub.make_client()
+                self.assertNotIn(bad, str(caught.exception))
+
     async def test_diagnostics_do_not_include_file_contents(self):
         path = self.root / "private_example.session"
         with patch.dict(os.environ, API_ID="12345", API_HASH="a"*32, USERBOT_SESSION=str(path)):
             for contents, hint in ((b"", "пуст"), (b"secret-test-value", "SQLite"),
+                                   (b"PK\x03\x04secret-test-value", "архив"),
+                                   (b"1secret-test-value", "StringSession"),
+                                   (self.synthetic_session().save().encode()+b" "*800, "формат"),
                                    (b"SQLite format 3\x00" + b"bad"*80, "SQLite")):
                 path.write_bytes(contents)
                 with self.assertRaisesRegex(ub.SetupError, hint) as caught:
