@@ -1213,6 +1213,37 @@ async def cb_vote(cq: CallbackQuery):
     await cq.answer({1: "👍 Нравится", -1: "👎 Не нравится", 0: "Голос снят"}[new])
 
 
+# ---------- бесплатное закрепление администратором ----------
+ADMIN_PIN_DAYS = (1, 7, 30)
+
+
+@r.callback_query(F.data.regexp(r"^apin:[1-9][0-9]{0,17}(?::back|:[0-9]{1,2}:[0-9]{1,12})?\Z"))
+async def cb_admin_pin(cq: CallbackQuery):
+    uid = cq.from_user.id
+    if not is_admin(uid) or not cq.message or cq.message.chat.type != "private":
+        return await cq.answer("Только для админов в личном чате с ботом", show_alert=True)
+    _, cid, *args = cq.data.split(":")
+    ch = await db.chat(int(cid))
+    if not ch or ch["status"] != "approved":
+        return await cq.answer("Карточка недоступна", show_alert=True)
+    if not args:
+        await cq.answer()
+        return await show(cq, views.admin_pin_menu(ch, ADMIN_PIN_DAYS))
+    if args[0] == "back":
+        await cq.answer()
+    else:
+        days, expected = map(int, args)
+        if days not in ADMIN_PIN_DAYS:
+            return await cq.answer("Недоступный срок", show_alert=True)
+        until = await db.admin_pin(ch["id"], days, expected)
+        if not until:
+            return await cq.answer("Закрепление изменилось или чат недоступен. Открой карточку заново.",
+                                   show_alert=True)
+        ch["pinned_until"] = until
+        await cq.answer(f"✅ Бесплатно закреплено до {views.pin_deadline(ch)}", show_alert=True)
+    await show(cq, await personal_card(ch, uid))
+
+
 # ---------- закрепление за звёзды ----------
 @r.callback_query(F.data.startswith("pinm:"))
 async def cb_pin_menu(cq: CallbackQuery):

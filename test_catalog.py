@@ -3,6 +3,7 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
@@ -42,6 +43,64 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ends[1] - ends[0], 86400)
         self.assertEqual((await db.chat(self.cid))["pinned_until"], ends[1])
         self.assertIsNone(await db.add_order(1, "avatar", 1, 30, "a"))
+
+    async def test_free_admin_pin_from_card(self):
+        await db.add_chat(title="Newer", likes=100, status="approved")
+        cq = NS(from_user=NS(id=42), message=NS(chat=NS(type="private")), answer=AsyncMock())
+        with patch.object(bot, "is_admin", side_effect=lambda uid: uid == 42), \
+                patch.object(bot, "show", new_callable=AsyncMock) as show, \
+                patch.object(bot, "start_broadcast") as broadcast, \
+                patch.object(bot.bot, "send_invoice", new_callable=AsyncMock) as invoice:
+            _, public = await bot.personal_card(await db.chat(self.cid), 7)
+            self.assertNotIn("apin:", str(public))
+            self.assertIn(f"pinm:{self.cid}", str(public))
+            _, admin = await bot.personal_card(await db.chat(self.cid), 42)
+            rows = admin["inline_keyboard"]
+            idx = next(i for i, row in enumerate(rows) if row[0].get("callback_data") == f"bc:{self.cid}")
+            cq.data = rows[idx + 1][0]["callback_data"]
+            await bot.r.callback_query.trigger(cq)
+            choices, back = show.await_args.args[1][1]["inline_keyboard"]
+            self.assertEqual([b["text"] for b in choices], ["1 день", "7 дней", "30 дней"])
+            cq.data = back[0]["callback_data"]
+            await bot.r.callback_query.trigger(cq)
+            self.assertEqual((await db.chat(self.cid))["pinned_until"], 0)
+            cq.data = choices[1]["callback_data"]
+            now = int(time.time())
+            with patch.object(db.time, "time", return_value=now):
+                await bot.r.callback_query.trigger(cq)
+            self.assertIn("В топе до", show.await_args.args[1][0])
+            self.assertEqual((await db.chat(self.cid))["pinned_until"], now + 7 * 86400)
+            for mode in ("all", "top"):
+                self.assertEqual((await bot.d.browse(7, mode))[0][0]["id"], self.cid)
+            broadcast.assert_not_called()
+            invoice.assert_not_awaited()
+            self.assertEqual(len(await db.q("SELECT * FROM payments")), 2)  # legacy fixtures only
+            self.assertFalse(await db.q("SELECT * FROM receipts WHERE charge_id!='old'"))
+
+    async def test_admin_pin_access_and_status(self):
+        cq = NS(from_user=NS(id=7), message=NS(chat=NS(type="private")), answer=AsyncMock(),
+                data=f"apin:{self.cid}:1:0")
+        with patch.object(bot, "is_admin", side_effect=lambda uid: uid == 42):
+            await bot.cb_admin_pin(cq)
+            cq.from_user.id = 42
+            cq.message.chat.type = "group"
+            await bot.cb_admin_pin(cq)
+            cq.message.chat.type = "private"
+            cq.data = f"apin:{self.cid}:99:0"
+            await bot.cb_admin_pin(cq)
+            await db.update_chat(self.cid, status="pending")
+            self.assertNotIn("apin:", str(bot.views.card(await db.chat(self.cid), admin=True)))
+            cq.data = f"apin:{self.cid}:1:0"
+            await bot.cb_admin_pin(cq)
+            self.assertIsNone(await db.admin_pin(self.cid, 1, 0))
+            self.assertEqual((await db.chat(self.cid))["pinned_until"], 0)
+
+    async def test_admin_pin_extends_paid_once(self):
+        end = await db.pin(self.cid, 8, 1, 50, "paid")
+        self.assertIsNone(await db.admin_pin(self.cid, 1, 0))  # menu opened before payment
+        results = await asyncio.gather(*(db.admin_pin(self.cid, 30, end) for _ in range(2)))
+        self.assertCountEqual(results, [end + 30 * 86400, None])
+        self.assertEqual((await db.chat(self.cid))["pinned_until"], end + 30 * 86400)
 
     async def test_rollback(self):
         await db.run("CREATE TRIGGER fail BEFORE INSERT ON payments BEGIN SELECT RAISE(ABORT,'stop'); END")

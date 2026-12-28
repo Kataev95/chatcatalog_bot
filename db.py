@@ -210,6 +210,15 @@ async def log_view(cid, uid):
 
 
 # ---------- закрепление ----------
+async def admin_pin(cid, days, expected_until):
+    # Сравнение срока защищает от двойного нажатия и изменения закрепления после открытия меню.
+    until = max(int(time.time()), expected_until) + days * 86400
+    _, changed = await run("""UPDATE chats SET pinned_until=?
+                             WHERE id=? AND status='approved' AND COALESCE(pinned_until,0)=?""",
+                           until, cid, expected_until)
+    return until if changed else None
+
+
 async def claim(conn, charge_id):
     if not charge_id:
         raise ValueError("Missing charge ID")

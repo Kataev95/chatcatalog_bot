@@ -29,6 +29,10 @@ def pinned(ch) -> bool:
     return int(ch.get("pinned_until") or 0) > time.time()
 
 
+def pin_deadline(ch):
+    return time.strftime("%d.%m.%Y %H:%M МСК", time.gmtime(ch["pinned_until"] + 10800))
+
+
 def rating(ch) -> str:
     s = int(ch.get("likes") or 0) - int(ch.get("dislikes") or 0)
     return f"{s:+d}" if s else "0"
@@ -134,7 +138,7 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
     if ch.get("age"):
         meta.append(f"Возраст {esc(ch['age'])}")
     if pinned(ch):
-        meta.append("📌 В топе")
+        meta.append(f"📌 В топе до {pin_deadline(ch)}" if admin else "📌 В топе")
     about = f"<blockquote expandable>{esc(ch['about'])}</blockquote>" if ch.get("about") else ""
     tags = f"<p>{esc(ch['tags'])}</p>" if ch.get("tags") else ""
     handle = f"<p><b>@{esc(ch['username'])}</b></p>" if ch.get("username") else ""
@@ -161,7 +165,8 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
     rows = [
         [btn(f"👍 {likes}", f"vote:1:{ch['id']}", style="success" if my_vote == 1 else None),
          btn(f"👎 {dislikes}", f"vote:-1:{ch['id']}", style="danger" if my_vote == -1 else None)],
-        [btn("↗️ Поделиться", copy=url), btn("🚀 Поднять в топ", f"pinm:{ch['id']}")],
+        [btn("↗️ Поделиться", copy=url),
+         btn("⭐ Поднять за звёзды" if admin else "🚀 Поднять в топ", f"pinm:{ch['id']}")],
     ] if ch.get("status") == "approved" else [[btn("↗️ Поделиться", copy=url)]]
     if ch.get("status") == "approved":
         marks = ch.get("marks", set())
@@ -180,6 +185,7 @@ def card(ch, admin=False, moderation=False, random=False, my_vote=0):
             rows.append([btn("📊 Статистика чата", f"metrics:{ch['id']}:7")])
             rows.append([btn("📣 Разослать всем" + (" (уже было)" if ch.get("broadcast_at") else ""),
                              f"bc:{ch['id']}")])
+            rows.append([btn("🚀 Поднять в топе бесплатно", f"apin:{ch['id']}", style="success")])
     rows.append([btn("⬅️ Ко всем чатам", "all:0"), btn("Меню", "home")])
     return body, kb(*rows)
 
@@ -221,6 +227,18 @@ def import_report(added, dup, failed, names):
         f"<tr><td>⚠️ Не найдено / не чат</td><td align=\"right\">{failed}</td></tr></table>"
         + (f"<details><summary>Что добавлено</summary><ul>{lst}</ul>{more}</details>" if names else "")
     )
+
+
+def admin_pin_menu(ch, durations):
+    cid = ch["id"]
+    current = ch.get("pinned_until") or 0
+    body = (f"<h3>🚀 {esc(ch['title'] or 'Чат')}</h3>"
+            "<p>Бесплатное закрепление в разделах «Все чаты» и «Топ». Рассылки не будет.</p>")
+    if pinned(ch):
+        body += f"<p>Чат уже в топе до {pin_deadline(ch)}. Выбранный срок добавится к оставшемуся.</p>"
+    return body + "<p>Выбери срок закрепления.</p>", kb(
+        [btn(days_word(days), f"apin:{cid}:{days}:{current}", style="success") for days in durations],
+        [btn("⬅️ Назад", f"apin:{cid}:back")])
 
 
 # ---------------- закрепление за звёзды ----------------
